@@ -174,14 +174,19 @@ class FluentJobBuilder:
         Set one-time date trigger - run once at specified time.
 
         Args:
-            when: ISO format datetime string or datetime object
+            when: ISO format datetime string or datetime object. With no UTC offset it is
+                interpreted in the job's timezone (UTC unless set via config(timezone=...)),
+                never in the host machine's local timezone.
 
         Returns:
             Self for method chaining
 
         Examples:
-            scheduler.once(when="2025-01-20T10:00:00").run("notify")
-            scheduler.once(when=datetime(2025, 1, 20, 10, 0)).run("task")
+            scheduler.once(when="2025-01-20T10:00:00").run("notify")  # 10:00 UTC
+            scheduler.once(when=datetime(2025, 1, 20, 10, 0)).run("task")  # 10:00 UTC
+            scheduler.config(timezone="Asia/Seoul").once(
+                when="2025-01-20T10:00:00"
+            ).run("task")  # 10:00 KST
         """
         self._trigger_type = "date"
         self._trigger_params = {"run_date": when}

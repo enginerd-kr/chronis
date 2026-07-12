@@ -97,7 +97,12 @@ class CronTrigger(TriggerStrategy):
 
 
 class DateTrigger(TriggerStrategy):
-    """Trigger for one-time execution at a specific date/time."""
+    """Trigger for one-time execution at a specific date/time.
+
+    A run_date without an offset is interpreted in the job's timezone (UTC by default),
+    never in the host machine's local timezone — the same job definition must resolve to
+    the same instant on a developer laptop and inside a container.
+    """
 
     def calculate_next_run_time(
         self,
@@ -110,6 +115,8 @@ class DateTrigger(TriggerStrategy):
             return None
 
         next_time = parse_iso_datetime(run_date_str)
+        if next_time.tzinfo is None:
+            next_time = next_time.replace(tzinfo=get_timezone(timezone))
         next_time_utc = next_time.astimezone(ZoneInfo("UTC"))
 
         if current_time and next_time_utc <= current_time.astimezone(ZoneInfo("UTC")):

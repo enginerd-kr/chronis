@@ -71,6 +71,7 @@ class BaseScheduler(ABC):
         self.on_success = on_success
 
         self._running = False
+        self._executor_shutdown = False
 
         self._job_registry: dict[str, Callable] = {}
         self._failure_handler_registry: dict[str, OnFailureCallback] = {}
@@ -85,12 +86,18 @@ class BaseScheduler(ABC):
         self._init_execution_coordinator()
 
     def _init_execution_coordinator(self) -> None:
-        """Initialize execution coordinator with thread pool."""
+        """Build a fresh thread pool and coordinator.
+
+        Called again on restart: a ThreadPoolExecutor cannot be reused after shutdown, so
+        start() must rebuild it. The registries are shared by reference, so registered
+        functions and handlers survive.
+        """
         from concurrent.futures import ThreadPoolExecutor
 
         self._executor = ThreadPoolExecutor(
             max_workers=self.max_workers, thread_name_prefix="chronis-worker-"
         )
+        self._executor_shutdown = False
 
         self._execution_coordinator = ExecutionCoordinator(
             storage=self.storage,
@@ -163,12 +170,42 @@ class BaseScheduler(ABC):
             with self._registry_lock:
                 self._success_handler_registry[job.job_id] = job.on_success
 
+        self._ensure_function_registered(job)
+
         job_data = job.to_dict()
         try:
             result = self.storage.create_job(job_data)  # type: ignore[arg-type]
             return JobInfo.from_dict(result)  # type: ignore[arg-type]
         except ValueError as e:
             raise JobAlreadyExistsError(str(e)) from e
+
+    def _ensure_function_registered(self, job: JobDefinition) -> None:
+        """Register the job's callable, and warn when a job function is unknown here.
+
+        Jobs are executed by looking `func_name` up in the registry, so a callable is
+        registered under its import path — otherwise it would never resolve and the job
+        would fail on every run.
+
+        An unknown name is only a warning, not an error: creating a job in one process
+        (e.g. an API pod) and executing it in another (a worker pod) is a supported setup,
+        and the creating process legitimately may not have the function.
+        """
+        func_name = job.func_name
+
+        if not isinstance(job.func, str):
+            self.register_job_function(func_name, job.func)
+            return
+
+        with self._registry_lock:
+            is_registered = func_name in self._job_registry
+
+        if not is_registered:
+            self.logger.warning(
+                "Job function is not registered in this process. It must be registered "
+                "wherever the job runs, or execution will fail.",
+                job_id=job.job_id,
+                func_name=func_name,
+            )
 
     def get_job(self, job_id: str) -> JobInfo | None:
         """

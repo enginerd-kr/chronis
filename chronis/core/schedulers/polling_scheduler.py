@@ -22,7 +22,7 @@ from chronis.core.schedulers.next_run_calculator import NextRunTimeCalculator
 from chronis.core.state.enums import TriggerType
 from chronis.type_defs import JobStorageData
 from chronis.utils.logging import ContextLogger
-from chronis.utils.time import get_timezone, utc_now
+from chronis.utils.time import utc_now
 
 
 class _PeriodicRunner:
@@ -159,6 +159,9 @@ class PollingScheduler(BaseScheduler):
         self.executor_interval_seconds = executor_interval_seconds or max(
             1, polling_interval_seconds / 2
         )
+        # Several beats must fit inside the stuck-job cutoff (2x lock_ttl) so a live
+        # job is never mistaken for one orphaned by a dead process.
+        self.heartbeat_interval_seconds = max(1, lock_ttl_seconds / 3)
 
         self._job_queue = JobQueue(max_queue_size=self.max_queue_size)
         self._node_id = str(uuid.uuid4())
@@ -183,9 +186,19 @@ class PollingScheduler(BaseScheduler):
                 "Scheduler is already running. Call scheduler.stop() first to restart."
             )
 
+        # A previous stop() shut the thread pool down; it cannot accept new work again.
+        # Rebuild it (and the coordinator) before any task is bound to it below.
+        if self._executor_shutdown:
+            self._init_execution_coordinator()
+
         self._runner = _PeriodicRunner()
         self._runner.add_task(self._execute_queued_jobs, self.executor_interval_seconds, "executor")
         self._runner.add_task(self._enqueue_jobs, self.polling_interval_seconds, "polling")
+        self._runner.add_task(
+            self._execution_coordinator.heartbeat,
+            self.heartbeat_interval_seconds,
+            "heartbeat",
+        )
         self._runner.start()
         self._running = True
 
@@ -217,6 +230,7 @@ class PollingScheduler(BaseScheduler):
         self._runner.shutdown(wait=True)
         self._execution_coordinator.shutdown_async(wait=True)
         self._executor.shutdown(wait=True, cancel_futures=False)
+        self._executor_shutdown = True
 
         self._running = False
 
@@ -242,7 +256,12 @@ class PollingScheduler(BaseScheduler):
         return self._job_queue.get_status()
 
     def _recover_stuck_jobs(self) -> None:
-        """Detect and recover jobs stuck in RUNNING state after process crash."""
+        """Detect and recover jobs left in RUNNING state by a crashed process.
+
+        A job is considered orphaned only once its updated_at has gone stale. Live jobs
+        keep theirs fresh via ExecutionCoordinator.heartbeat(), so a long-running job is
+        never reclaimed while it is still executing.
+        """
         try:
             cutoff = (utc_now() - timedelta(seconds=self.lock_ttl_seconds * 2)).isoformat()
             stuck_jobs = self.storage.query_jobs(
@@ -252,16 +271,28 @@ class PollingScheduler(BaseScheduler):
 
             for job in stuck_jobs:
                 job_id = job.get("job_id", "")
+
+                # Pin the observed heartbeat: if one lands between this query and the
+                # swap, the job is alive after all and the CAS must fail.
+                expected_values: dict[str, Any] = {"status": "running"}
+                observed_updated_at = job.get("updated_at")
+                if observed_updated_at:
+                    expected_values["updated_at"] = observed_updated_at
+
                 self.logger.warning("Recovering stuck job", job_id=job_id)
                 try:
-                    self.storage.compare_and_swap_job(
+                    recovered, _ = self.storage.compare_and_swap_job(
                         job_id,
-                        expected_values={"status": "running"},
+                        expected_values=expected_values,
                         updates={
                             "status": "scheduled",
                             "updated_at": utc_now().isoformat(),
                         },
                     )
+                    if not recovered:
+                        self.logger.debug(
+                            "Stuck job recovery skipped, job is still alive", job_id=job_id
+                        )
                 except Exception as e:
                     self.logger.warning("Failed to recover stuck job", job_id=job_id, error=str(e))
         except Exception as e:
@@ -408,6 +439,11 @@ class PollingScheduler(BaseScheduler):
         Called periodically by the periodic runner.
         Fetches job data from storage and submits jobs to thread pool in batches
         for concurrent execution, improving throughput in distributed environments.
+
+        Every dequeued job_id is released back to the queue unless execution actually
+        started (in which case the execution's completion callback releases it). Without
+        this, a single storage or lock error would strand those ids in the in-flight set
+        forever and permanently exhaust the queue.
         """
         try:
             batch_size = 100
@@ -424,23 +460,35 @@ class PollingScheduler(BaseScheduler):
                 if not job_ids:
                     break
 
-                jobs_dict = self.storage.get_jobs_batch(job_ids)
+                self._execute_batch(job_ids)
 
-                for job_id in job_ids:
+        except Exception as e:
+            self.logger.error("Executor error", error=str(e))
+
+    def _execute_batch(self, job_ids: list[str]) -> None:
+        """Fetch and dispatch one batch of dequeued job IDs, releasing any it cannot start."""
+        unstarted = set(job_ids)
+        try:
+            jobs_dict = self.storage.get_jobs_batch(job_ids)
+
+            for job_id in job_ids:
+                try:
                     job_data = jobs_dict.get(job_id)
                     if job_data is None:
-                        self._job_queue.mark_completed(job_id)
                         continue
 
                     executed = self._execution_coordinator.try_execute(
                         dict(job_data), on_complete=self._job_queue.mark_completed
                     )
-
-                    if not executed:
-                        self._job_queue.mark_completed(job_id)
-
+                    if executed:
+                        unstarted.discard(job_id)
+                except Exception as e:
+                    self.logger.error("Job dispatch failed", job_id=job_id, error=str(e))
         except Exception as e:
-            self.logger.error("Executor error", error=str(e))
+            self.logger.error("Batch fetch failed", error=str(e), job_count=len(job_ids))
+        finally:
+            for job_id in unstarted:
+                self._job_queue.mark_completed(job_id)
 
     def create_interval_job(
         self,
@@ -585,10 +633,11 @@ class PollingScheduler(BaseScheduler):
         if_missed: Literal["skip", "run_once", "run_all"] | None = None,
         misfire_threshold_seconds: int = 60,
     ) -> JobInfo:
-        """Create one-time job (runs once at specific date/time)."""
+        """Create one-time job (runs once at specific date/time).
+
+        A run_date with no tzinfo is interpreted in the job's `timezone` (UTC by default).
+        """
         if isinstance(run_date, datetime):
-            if run_date.tzinfo is None:
-                run_date = run_date.astimezone(get_timezone("UTC"))
             run_date = run_date.isoformat()
 
         return self.create_job(
@@ -704,13 +753,18 @@ class PollingScheduler(BaseScheduler):
         Create a one-time job at specified datetime.
 
         Args:
-            when: ISO format datetime string or datetime object
+            when: ISO format datetime string or datetime object. With no UTC offset it is
+                interpreted in the job's timezone (UTC unless set via config(timezone=...)),
+                never in the host machine's local timezone.
 
         Returns:
             FluentJobBuilder for method chaining
 
         Example:
-            scheduler.once(when="2025-01-20T10:00:00").run("notify")
+            scheduler.once(when="2025-01-20T10:00:00").run("notify")  # 10:00 UTC
+            scheduler.config(timezone="Asia/Seoul").once(
+                when="2025-01-20T10:00:00"
+            ).run("notify")  # 10:00 KST
         """
         from chronis.core.schedulers.fluent_builders import FluentJobBuilder
 

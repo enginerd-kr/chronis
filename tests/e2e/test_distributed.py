@@ -1,7 +1,7 @@
 """Tests for distributed lock functionality with multiple schedulers (simplified)."""
 
 import time
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from conftest import wait_for
@@ -76,7 +76,7 @@ class TestDistributedLock:
             scheduler.register_job_function("test_func", test_func)
 
         # Schedule n_jobs jobs at same time
-        run_time = datetime.now() + timedelta(seconds=2)
+        run_time = datetime.now(UTC) + timedelta(seconds=2)
         for i in range(n_jobs):
             job_id = f"job_{i}"
             schedulers[i % 3].create_date_job(

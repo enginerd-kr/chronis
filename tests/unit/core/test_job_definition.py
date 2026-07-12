@@ -368,3 +368,37 @@ class TestDetermineNextStatus:
         for tt in ["date", "interval", "cron"]:
             result = JobInfo.determine_next_status_after_execution(tt, False)
             assert result == JobStatus.FAILED
+
+
+class TestFuncName:
+    """func_name is the registry key the executor looks the function up by."""
+
+    def test_string_func_is_used_verbatim(self):
+        """문자열 func → 그대로 레지스트리 키."""
+        job = JobDefinition(
+            job_id="j1",
+            name="Job",
+            trigger_type=TriggerType.INTERVAL,
+            trigger_args={"seconds": 30},
+            func="send_email",
+        )
+
+        assert job.func_name == "send_email"
+        assert job.to_dict()["func_name"] == "send_email"
+
+    def test_callable_func_is_keyed_by_import_path(self):
+        """콜러블 func → import 경로가 레지스트리 키."""
+
+        def my_task():
+            pass
+
+        job = JobDefinition(
+            job_id="j1",
+            name="Job",
+            trigger_type=TriggerType.INTERVAL,
+            trigger_args={"seconds": 30},
+            func=my_task,
+        )
+
+        assert job.func_name == f"{my_task.__module__}.my_task"
+        assert job.to_dict()["func_name"] == job.func_name

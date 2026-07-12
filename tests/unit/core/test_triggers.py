@@ -1,6 +1,10 @@
 """Unit tests for Trigger classes."""
 
+import os
+import time
 from datetime import datetime, timedelta
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 from chronis.core.triggers import CronTrigger, DateTrigger, IntervalTrigger
 from chronis.utils.time import utc_now
@@ -161,3 +165,62 @@ class TestDateTrigger:
 
         assert next_run is not None
         assert next_run.tzinfo is not None
+
+
+class TestDateTriggerNaiveDatetime:
+    """A run_date with no UTC offset must resolve against the job's timezone.
+
+    Falling back to the host's local timezone (datetime.astimezone's default for naive
+    values) made the same job definition fire at different instants on a developer laptop
+    and inside a container, and silently ignored the job's own timezone.
+    """
+
+    def test_naive_run_date_uses_job_timezone_not_host(self):
+        """naive 문자열 → job의 timezone으로 해석 (호스트 TZ 무관)."""
+        trigger = DateTrigger()
+
+        as_utc = trigger.calculate_next_run_time(
+            trigger_args={"run_date": "2035-12-25T09:00:00"},
+            timezone="UTC",
+            current_time=utc_now(),
+        )
+        as_seoul = trigger.calculate_next_run_time(
+            trigger_args={"run_date": "2035-12-25T09:00:00"},
+            timezone="Asia/Seoul",
+            current_time=utc_now(),
+        )
+
+        assert as_utc == datetime(2035, 12, 25, 9, 0, tzinfo=ZoneInfo("UTC"))
+        # 09:00 KST is 00:00 UTC
+        assert as_seoul == datetime(2035, 12, 25, 0, 0, tzinfo=ZoneInfo("UTC"))
+
+    def test_explicit_offset_is_respected(self):
+        """offset이 명시된 값은 timezone 인자와 무관하게 그대로 해석."""
+        trigger = DateTrigger()
+
+        next_run = trigger.calculate_next_run_time(
+            trigger_args={"run_date": "2035-12-25T09:00:00+09:00"},
+            timezone="UTC",
+            current_time=utc_now(),
+        )
+
+        assert next_run == datetime(2035, 12, 25, 0, 0, tzinfo=ZoneInfo("UTC"))
+
+    def test_naive_result_is_independent_of_host_timezone(self):
+        """호스트 TZ를 바꿔도 동일한 절대 시각."""
+        trigger = DateTrigger()
+        args = {"run_date": "2035-12-25T09:00:00"}
+
+        results = []
+        for host_tz in ("Asia/Seoul", "UTC", "America/New_York"):
+            with patch.dict(os.environ, {"TZ": host_tz}):
+                time.tzset()
+                results.append(
+                    trigger.calculate_next_run_time(
+                        trigger_args=args, timezone="UTC", current_time=utc_now()
+                    )
+                )
+        time.tzset()  # restore the process default
+
+        assert len(set(results)) == 1
+        assert results[0] == datetime(2035, 12, 25, 9, 0, tzinfo=ZoneInfo("UTC"))

@@ -83,6 +83,17 @@ class JobDefinition(BaseModel):
             raise ValueError(f"Priority must be between 0 and 10, got {v}")
         return v
 
+    @property
+    def func_name(self) -> str:
+        """Registry key the job function is looked up by at execution time.
+
+        A callable is keyed by its import path, so it must be registered under that same
+        name — see BaseScheduler.create_job, which registers it automatically.
+        """
+        if isinstance(self.func, str):
+            return self.func
+        return f"{self.func.__module__}.{self.func.__name__}"
+
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for storage."""
         if self.next_run_time is None:
@@ -95,10 +106,7 @@ class JobDefinition(BaseModel):
             tz = get_timezone(self.timezone)
             next_run_time_local = next_run_time_utc.astimezone(tz)
 
-        if isinstance(self.func, str):
-            func_name = self.func
-        else:
-            func_name = f"{self.func.__module__}.{self.func.__name__}"
+        func_name = self.func_name
 
         initial_status = JobStatus.SCHEDULED if next_run_time_utc else self.status
 

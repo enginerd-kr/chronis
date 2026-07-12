@@ -106,3 +106,91 @@ class TestExecuteQueuedJobsErrorPaths:
 
         # Should complete without error and without touching storage
         scheduler._execute_queued_jobs()
+
+
+class TestQueueSlotsAlwaysReleased:
+    """Dequeued job IDs must never be stranded in the in-flight set.
+
+    A stranded ID is never re-enqueued and its queue slot is never returned, so a single
+    transient storage/lock error would permanently starve the scheduler.
+    """
+
+    def test_storage_error_releases_every_dequeued_job(self):
+        """get_jobs_batch 예외 → dequeue된 job_id 전부 반납, 큐 자력 회복."""
+        scheduler = _make_scheduler(max_queue_size=5)
+
+        for i in range(5):
+            scheduler._job_queue.add_job(f"job-{i}")
+        assert scheduler._job_queue.get_available_slots() == 0
+
+        scheduler.storage.get_jobs_batch = Mock(side_effect=ConnectionError("storage timeout"))
+        scheduler._execute_queued_jobs()
+
+        assert scheduler._job_queue.get_available_slots() == 5
+        assert scheduler._job_queue.get_status()["in_flight_jobs"] == 0
+        # The same job can be picked up again on the next poll
+        assert scheduler._job_queue.add_job("job-0") is True
+
+    def test_lock_acquire_error_releases_every_dequeued_job(self):
+        """lock.acquire 예외 → 배치 전체가 중단되지 않고 슬롯 전부 반납."""
+        scheduler = _make_scheduler(max_queue_size=5)
+        storage = scheduler.storage
+
+        for i in range(3):
+            storage.create_job(
+                {
+                    "job_id": f"job-{i}",
+                    "name": "Job",
+                    "trigger_type": "interval",
+                    "trigger_args": {"seconds": 30},
+                    "timezone": "UTC",
+                    "status": "scheduled",
+                    "next_run_time": utc_now().isoformat(),
+                    "next_run_time_local": utc_now().isoformat(),
+                    "metadata": {},
+                    "created_at": utc_now().isoformat(),
+                    "updated_at": utc_now().isoformat(),
+                }
+            )
+            scheduler._job_queue.add_job(f"job-{i}")
+
+        scheduler.lock.acquire = Mock(side_effect=ConnectionError("lock backend down"))
+        scheduler._execute_queued_jobs()
+
+        assert scheduler._job_queue.get_available_slots() == 5
+        assert scheduler._job_queue.get_status()["in_flight_jobs"] == 0
+
+    def test_lock_release_error_does_not_abort_batch(self):
+        """lock.release 실패는 non-critical → 나머지 job은 계속 dispatch."""
+        scheduler = _make_scheduler(max_queue_size=5)
+        storage = scheduler.storage
+        executed = []
+        scheduler.register_job_function("noop", lambda **kwargs: executed.append(1))
+
+        for i in range(3):
+            storage.create_job(
+                {
+                    "job_id": f"job-{i}",
+                    "name": "Job",
+                    "trigger_type": "interval",
+                    "trigger_args": {"seconds": 30},
+                    "timezone": "UTC",
+                    "func_name": "noop",
+                    "status": "scheduled",
+                    "next_run_time": utc_now().isoformat(),
+                    "next_run_time_local": utc_now().isoformat(),
+                    "metadata": {},
+                    "created_at": utc_now().isoformat(),
+                    "updated_at": utc_now().isoformat(),
+                }
+            )
+            scheduler._job_queue.add_job(f"job-{i}")
+
+        # tenacity reraise=True surfaces the original error, not RetryError
+        scheduler.lock.release = Mock(side_effect=ConnectionError("lock backend down"))
+
+        scheduler._execute_queued_jobs()
+        scheduler._executor.shutdown(wait=True)
+
+        assert len(executed) == 3
+        assert scheduler._job_queue.get_available_slots() == 5

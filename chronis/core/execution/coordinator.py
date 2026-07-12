@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from datetime import timedelta
 from typing import Any
 
-from tenacity import RetryError, retry, stop_after_attempt, wait_random_exponential
+from tenacity import retry, stop_after_attempt, wait_random_exponential
 
 from chronis.adapters.base import JobStorageAdapter, LockAdapter
 from chronis.core.common.exceptions import JobTimeoutError
@@ -21,6 +21,27 @@ from chronis.core.state.enums import TriggerType
 from chronis.type_defs import JobUpdateData
 from chronis.utils.logging import ContextLogger
 from chronis.utils.time import get_timezone, parse_iso_datetime, utc_now
+
+
+class _OutcomeGate:
+    """One-shot gate ensuring a single execution yields exactly one outcome.
+
+    A sync job with a timeout has two racing deciders: the worker thread (success or
+    failure) and the timeout Timer. Both must call claim() first; only the winner
+    applies its outcome.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._claimed = False
+
+    def claim(self) -> bool:
+        """Claim the right to decide this execution's outcome. True for the first caller only."""
+        with self._lock:
+            if self._claimed:
+                return False
+            self._claimed = True
+            return True
 
 
 class ExecutionCoordinator:
@@ -60,6 +81,9 @@ class ExecutionCoordinator:
 
         self._job_executor = JobExecutor(function_registry, logger)
 
+        self._running_job_ids: set[str] = set()
+        self._running_lock = threading.Lock()
+
     def try_execute(self, job_data: dict[str, Any], on_complete: Callable[[str], None]) -> bool:
         """
         Try to execute a job with distributed lock.
@@ -87,19 +111,63 @@ class ExecutionCoordinator:
                 if not success or updated_job is None:
                     return False
 
-                self._trigger_execution(updated_job, job_logger, on_complete)
+                self._track_running(job_id)
+                try:
+                    self._trigger_execution(updated_job, job_logger, on_complete)
+                except Exception:
+                    self._untrack_running(job_id)
+                    raise
                 return True
 
             except Exception as e:
                 job_logger.error("Job execution failed", error=str(e), exc_info=True)
                 return False
 
+    def _track_running(self, job_id: str) -> None:
+        """Mark a job as executing on this node so heartbeat() keeps it alive."""
+        with self._running_lock:
+            self._running_job_ids.add(job_id)
+
+    def _untrack_running(self, job_id: str) -> None:
+        """Stop heartbeating a job that is no longer executing on this node."""
+        with self._running_lock:
+            self._running_job_ids.discard(job_id)
+
+    def heartbeat(self) -> None:
+        """Refresh updated_at for every job currently executing on this node.
+
+        Stuck-job recovery treats a stale updated_at as "the process that claimed this
+        job died". Without a heartbeat, any job that simply runs for a long time looks
+        dead and gets handed to another worker while it is still running.
+        """
+        with self._running_lock:
+            job_ids = list(self._running_job_ids)
+
+        if not job_ids:
+            return
+
+        now = utc_now().isoformat()
+        for job_id in job_ids:
+            try:
+                self.storage.update_job(job_id, {"updated_at": now})
+            except Exception as e:
+                self.logger.debug("Heartbeat failed", job_id=job_id, error=str(e))
+
     @contextmanager
     def _acquire_lock_context(self, lock_key: str) -> Generator[bool, None, None]:
-        """Context manager for lock acquisition and release with retry."""
+        """Context manager for lock acquisition and release with retry.
+
+        Adapter errors are contained here: a failed acquire yields False rather than
+        propagating, so a lock backend hiccup cannot abort the caller's whole batch.
+        """
         lock_acquired = False
         try:
             lock_acquired = self.lock.acquire(lock_key, self.lock_ttl_seconds, blocking=False)
+        except Exception as e:
+            self.logger.warning("Lock acquisition failed", lock_key=lock_key, error=str(e))
+            lock_acquired = False
+
+        try:
             yield lock_acquired
         finally:
             if lock_acquired:
@@ -123,25 +191,34 @@ class ExecutionCoordinator:
         func_name = job_data.get("func_name", "")
         timeout_seconds = job_data.get("timeout_seconds")
 
+        def _on_done(_future: Any) -> None:
+            self._untrack_running(job_id)
+            on_complete(job_id)
+
         try:
             if self._job_executor.is_async(func_name):
                 loop = self._job_executor.ensure_async_loop()
                 future = asyncio.run_coroutine_threadsafe(
                     self._execute_async(job_data, job_logger), loop
                 )
-                future.add_done_callback(lambda f: on_complete(job_id))
+                future.add_done_callback(_on_done)
             else:
-                timed_out = threading.Event() if timeout_seconds else None
+                gate = _OutcomeGate() if timeout_seconds else None
 
                 future = self.executor.submit(
-                    self._execute_in_background, job_data, job_logger, timed_out
+                    self._execute_in_background, job_data, job_logger, gate
                 )
-                future.add_done_callback(lambda f: on_complete(job_id))
+                future.add_done_callback(_on_done)
 
-                if timeout_seconds and timed_out is not None:
+                if timeout_seconds and gate is not None:
+                    timeout_gate = gate
 
                     def _on_timeout() -> None:
-                        timed_out.set()
+                        # The worker may have already finished and claimed the outcome
+                        # while post-execution handling was still in flight.
+                        if not timeout_gate.claim():
+                            return
+
                         job_logger.error(
                             "Job timed out",
                             timeout_seconds=timeout_seconds,
@@ -178,22 +255,22 @@ class ExecutionCoordinator:
         self,
         job_data: dict[str, Any],
         job_logger: ContextLogger,
-        timed_out: threading.Event | None = None,
+        gate: _OutcomeGate | None = None,
     ) -> None:
         """Execute sync job in background thread.
 
         Args:
-            timed_out: If set, the Timer already fired and marked the job as failed.
-                       This prevents double success/failure handling.
+            gate: Present when the job has a timeout. The outcome must be claimed before
+                  it is applied, so the Timer and this thread cannot both write one.
         """
         try:
             self._job_executor.execute_sync(job_data, job_logger)
-            if timed_out and timed_out.is_set():
-                return  # Timer already handled failure
+            if gate and not gate.claim():
+                return  # Timer already claimed the outcome
             self._handle_job_success(job_data, job_logger)
         except Exception as e:
-            if timed_out and timed_out.is_set():
-                return  # Timer already handled failure
+            if gate and not gate.claim():
+                return  # Timer already claimed the outcome
             self._handle_job_failure(job_data, e, job_logger)
 
     async def _execute_async(self, job_data: dict[str, Any], job_logger: ContextLogger) -> None:
@@ -442,8 +519,13 @@ class ExecutionCoordinator:
         self.lock.release(lock_key)
 
     def _try_release_lock(self, lock_key: str) -> None:
-        """Try to release lock, catching retry errors."""
+        """Try to release lock, swallowing any error.
+
+        With reraise=True tenacity re-raises the original exception, not RetryError,
+        so this must catch broadly. Release failure is non-critical: the lock expires
+        via TTL. Letting it escape would abort the caller's remaining batch.
+        """
         try:
             self._release_lock_with_retry(lock_key)
-        except RetryError:
-            pass  # Non-critical, lock will expire via TTL
+        except Exception as e:
+            self.logger.warning("Failed to release lock", lock_key=lock_key, error=str(e))
