@@ -22,7 +22,7 @@ from chronis.core.schedulers.next_run_calculator import NextRunTimeCalculator
 from chronis.core.state.enums import TriggerType
 from chronis.type_defs import JobStorageData
 from chronis.utils.logging import ContextLogger
-from chronis.utils.time import utc_now
+from chronis.utils.time import canonical_utc, canonical_utc_now, utc_now
 
 
 class _PeriodicRunner:
@@ -263,7 +263,7 @@ class PollingScheduler(BaseScheduler):
         never reclaimed while it is still executing.
         """
         try:
-            cutoff = (utc_now() - timedelta(seconds=self.lock_ttl_seconds * 2)).isoformat()
+            cutoff = canonical_utc(utc_now() - timedelta(seconds=self.lock_ttl_seconds * 2))
             stuck_jobs = self.storage.query_jobs(
                 filters={"status": "running", "updated_at_lte": cutoff},
                 limit=10,
@@ -286,7 +286,7 @@ class PollingScheduler(BaseScheduler):
                         expected_values=expected_values,
                         updates={
                             "status": "scheduled",
-                            "updated_at": utc_now().isoformat(),
+                            "updated_at": canonical_utc_now(),
                         },
                     )
                     if not recovered:
@@ -350,11 +350,11 @@ class PollingScheduler(BaseScheduler):
 
         # Over-fetch to account for node-specific hash reordering after re-sorting
         query_limit = int(limit * 1.5 + 1) if limit else None
-        filters = {"status": "scheduled", "next_run_time_lte": current_time.isoformat()}
+        filters = {"status": "scheduled", "next_run_time_lte": canonical_utc(current_time)}
         jobs = self.storage.query_jobs(filters=filters, limit=query_limit)
 
         normal_jobs, misfired_jobs = MisfireDetector.classify_due_jobs(
-            jobs, current_time.isoformat()
+            jobs, canonical_utc(current_time)
         )
 
         if misfired_jobs:
@@ -411,20 +411,20 @@ class PollingScheduler(BaseScheduler):
             self.storage.update_job(
                 job_id,
                 {
-                    "next_run_time": utc_time.isoformat(),
+                    "next_run_time": canonical_utc(utc_time),
                     "next_run_time_local": local_time.isoformat() if local_time else None,
-                    "updated_at": utc_now().isoformat(),
+                    "updated_at": canonical_utc_now(),
                 },
             )
             self.logger.info(
                 "Skipped misfired job, advanced to next run",
                 job_id=job_id,
-                next_run_time=utc_time.isoformat(),
+                next_run_time=canonical_utc(utc_time),
             )
         else:
             self.storage.update_job(
                 job_id,
-                {"status": "failed", "updated_at": utc_now().isoformat()},
+                {"status": "failed", "updated_at": canonical_utc_now()},
             )
             self.logger.warning(
                 "Cannot calculate next run time for misfired job, marking as failed",

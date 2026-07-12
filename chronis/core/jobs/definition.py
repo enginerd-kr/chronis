@@ -11,7 +11,7 @@ from chronis.core.misfire import MisfirePolicy
 from chronis.core.schedulers.next_run_calculator import NextRunTimeCalculator
 from chronis.core.state import JobStatus
 from chronis.core.state.enums import TriggerType
-from chronis.utils.time import get_timezone, utc_now
+from chronis.utils.time import canonical_utc, canonical_utc_now, get_timezone, utc_now
 
 if TYPE_CHECKING:
     from chronis.core.execution.callbacks import OnFailureCallback, OnSuccessCallback
@@ -120,7 +120,7 @@ class JobDefinition(BaseModel):
             "args": self.args,
             "kwargs": self.kwargs,
             "status": initial_status.value,
-            "next_run_time": (next_run_time_utc.isoformat() if next_run_time_utc else None),
+            "next_run_time": (canonical_utc(next_run_time_utc) if next_run_time_utc else None),
             "next_run_time_local": (
                 next_run_time_local.isoformat() if next_run_time_local else None
             ),
@@ -134,8 +134,8 @@ class JobDefinition(BaseModel):
             "misfire_threshold_seconds": self.misfire_threshold_seconds,
             "last_run_time": None,
             "last_scheduled_time": None,
-            "created_at": utc_now().isoformat(),
-            "updated_at": utc_now().isoformat(),
+            "created_at": canonical_utc_now(),
+            "updated_at": canonical_utc_now(),
         }
 
     def _calculate_initial_next_run_time(self) -> datetime | None:

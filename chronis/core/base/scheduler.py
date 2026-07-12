@@ -17,7 +17,7 @@ from chronis.core.jobs.definition import JobDefinition, JobInfo
 from chronis.core.state import JobStatus
 from chronis.core.state.enums import TriggerType
 from chronis.utils.logging import ContextLogger, _default_logger
-from chronis.utils.time import utc_now
+from chronis.utils.time import canonical_utc_now
 
 
 class BaseScheduler(ABC):
@@ -280,7 +280,7 @@ class BaseScheduler(ABC):
                 raise JobNotFoundError(f"Job {job_id} not found")
             return current
 
-        updates_dict["updated_at"] = utc_now().isoformat()
+        updates_dict["updated_at"] = canonical_utc_now()
 
         try:
             result = self.storage.update_job(job_id, updates_dict)  # type: ignore[arg-type]
@@ -357,7 +357,7 @@ class BaseScheduler(ABC):
                 "Use scheduler.query_jobs() to see available jobs."
             )
 
-        now_str = utc_now().isoformat()
+        now_str = canonical_utc_now()
         for expected_status in allowed:
             try:
                 success, _ = self.storage.compare_and_swap_job(

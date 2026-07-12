@@ -64,12 +64,16 @@ class DateTriggerArgs(TypedDict):
 
 
 class JobQueryFilter(TypedDict, total=False):
-    """Type definition for job query filters."""
+    """Filters a storage adapter must support in query_jobs().
+
+    Timestamp bounds are canonical UTC strings (see chronis.utils.time.canonical_utc).
+    """
 
     status: JobStatusStr
     trigger_type: TriggerTypeStr
     next_run_time_lte: str
     next_run_time_gte: str
+    updated_at_lte: str  # liveness lease bound: finds jobs orphaned by a dead process
 
 
 class JobUpdateData(TypedDict, total=False):

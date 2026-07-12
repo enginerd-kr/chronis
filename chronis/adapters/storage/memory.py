@@ -6,7 +6,6 @@ from typing import Any
 
 from chronis.adapters.base import JobStorageAdapter
 from chronis.type_defs import JobStorageData, JobUpdateData
-from chronis.utils.time import utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -45,12 +44,15 @@ class InMemoryStorage(JobStorageAdapter):
             return job.copy() if job else None  # type: ignore[union-attr]
 
     def update_job(self, job_id: str, updates: JobUpdateData) -> JobStorageData:
-        """Update a job."""
+        """Update a job.
+
+        updated_at is core's liveness lease, so it is stored verbatim and never stamped
+        here — see the JobStorageAdapter contract.
+        """
         with self._lock:
             if job_id not in self._jobs:
                 raise ValueError(f"Job {job_id} not found")
             self._jobs[job_id].update(updates)  # type: ignore[typeddict-item]
-            self._jobs[job_id]["updated_at"] = utc_now().isoformat()  # type: ignore[typeddict-item]
             return self._jobs[job_id].copy()  # type: ignore[return-value]
 
     def compare_and_swap_job(
@@ -89,7 +91,6 @@ class InMemoryStorage(JobStorageAdapter):
                     return (False, None)
 
             self._jobs[job_id].update(updates)  # type: ignore[typeddict-item]
-            self._jobs[job_id]["updated_at"] = utc_now().isoformat()  # type: ignore[typeddict-item]
             return (True, self._jobs[job_id].copy())  # type: ignore[return-value]
 
     def delete_job(self, job_id: str) -> bool:
@@ -116,13 +117,21 @@ class InMemoryStorage(JobStorageAdapter):
 
         Returns:
             List of jobs matching filters, sorted by next_run_time
+
+        Raises:
+            ValueError: If a filter key is not supported
         """
         with self._lock:
             jobs = [j.copy() for j in self._jobs.values()]  # type: ignore[misc]
 
         if filters:
+            self._reject_unknown_filters(filters)
+
             if "status" in filters:
                 jobs = [j for j in jobs if j.get("status") == filters["status"]]
+
+            if "trigger_type" in filters:
+                jobs = [j for j in jobs if j.get("trigger_type") == filters["trigger_type"]]
 
             if "next_run_time_lte" in filters:
                 jobs = [
@@ -130,6 +139,14 @@ class InMemoryStorage(JobStorageAdapter):
                     for j in jobs
                     if j.get("next_run_time") is not None
                     and j.get("next_run_time") <= filters["next_run_time_lte"]
+                ]
+
+            if "next_run_time_gte" in filters:
+                jobs = [
+                    j
+                    for j in jobs
+                    if j.get("next_run_time") is not None
+                    and j.get("next_run_time") >= filters["next_run_time_gte"]
                 ]
 
             if "updated_at_lte" in filters:

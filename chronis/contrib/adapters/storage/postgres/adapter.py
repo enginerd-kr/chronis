@@ -10,7 +10,6 @@ from psycopg2 import sql
 from chronis.adapters.base import JobStorageAdapter
 from chronis.contrib.adapters.storage.postgres.migration import MigrationRunner
 from chronis.type_defs import JobStorageData, JobUpdateData
-from chronis.utils.time import utc_now
 
 
 class PostgreSQLStorage(JobStorageAdapter):
@@ -71,8 +70,7 @@ class PostgreSQLStorage(JobStorageAdapter):
         """
         if not table_name:
             raise ValueError(
-                "Table name cannot be empty\n"
-                "Example: PostgreSQLStorage(conn, 'chronis_jobs')"
+                "Table name cannot be empty\nExample: PostgreSQLStorage(conn, 'chronis_jobs')"
             )
 
         if len(table_name) > self._MAX_TABLE_NAME_LENGTH:
@@ -89,6 +87,51 @@ class PostgreSQLStorage(JobStorageAdapter):
                 f"Allowed characters: letters, digits, underscores\n"
                 f"Valid examples: 'chronis_jobs', 'my_table_123', '_private'"
             )
+
+    def _build_filter_conditions(
+        self, filters: dict[str, Any] | None
+    ) -> tuple[list[str], list[Any]]:
+        """Translate query filters into SQL conditions and bind params.
+
+        Shared by query_jobs() and count_jobs() so the two can never drift apart on which
+        filters they honour — count_jobs silently ignoring updated_at_lte would report a
+        different population than the query it is supposed to be counting.
+        """
+        conditions: list[str] = []
+        params: list[Any] = []
+
+        if not filters:
+            return conditions, params
+
+        self._reject_unknown_filters(filters)
+
+        if "status" in filters:
+            conditions.append("status = %s")
+            params.append(filters["status"])
+
+        if "trigger_type" in filters:
+            conditions.append("data->>'trigger_type' = %s")
+            params.append(filters["trigger_type"])
+
+        if "next_run_time_lte" in filters:
+            conditions.append("next_run_time <= %s")
+            params.append(filters["next_run_time_lte"])
+
+        if "next_run_time_gte" in filters:
+            conditions.append("next_run_time >= %s")
+            params.append(filters["next_run_time_gte"])
+
+        if "updated_at_lte" in filters:
+            conditions.append("updated_at <= %s")
+            params.append(filters["updated_at_lte"])
+
+        for key, value in filters.items():
+            if key.startswith("metadata."):
+                metadata_key = key.replace("metadata.", "")
+                conditions.append("metadata @> %s::jsonb")
+                params.append(json.dumps({metadata_key: value}))
+
+        return conditions, params
 
     def create_job(self, job_data: JobStorageData) -> JobStorageData:
         """
@@ -108,9 +151,11 @@ class PostgreSQLStorage(JobStorageAdapter):
                             data,
                             status,
                             next_run_time,
-                            metadata
+                            metadata,
+                            created_at,
+                            updated_at
                         )
-                        VALUES (%s, %s, %s, %s, %s)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s)
                     """).format(sql.Identifier(self.table_name)),
                     (
                         job_id,
@@ -118,6 +163,8 @@ class PostgreSQLStorage(JobStorageAdapter):
                         job_data.get("status"),
                         job_data.get("next_run_time"),
                         json.dumps(job_data.get("metadata", {})),
+                        job_data.get("created_at"),
+                        job_data.get("updated_at"),
                     ),
                 )
                 self.conn.commit()
@@ -195,8 +242,9 @@ class PostgreSQLStorage(JobStorageAdapter):
         if job_data is None:
             raise ValueError(f"Job {job_id} not found")
 
+        # updated_at is core's liveness lease: stored verbatim, never stamped here. The
+        # column mirrors the JSON value so filters and CAS read one clock, not two.
         job_data.update(updates)  # type: ignore[typeddict-item]
-        job_data["updated_at"] = utc_now().isoformat()  # type: ignore[typeddict-item]
 
         with self.conn.cursor() as cursor:
             cursor.execute(
@@ -207,7 +255,7 @@ class PostgreSQLStorage(JobStorageAdapter):
                         status = %s,
                         next_run_time = %s,
                         metadata = %s,
-                        updated_at = NOW()
+                        updated_at = %s
                     WHERE job_id = %s
                 """).format(sql.Identifier(self.table_name)),
                 (
@@ -215,6 +263,7 @@ class PostgreSQLStorage(JobStorageAdapter):
                     job_data.get("status"),
                     job_data.get("next_run_time"),
                     json.dumps(job_data.get("metadata", {})),
+                    job_data.get("updated_at"),
                     job_id,
                 ),
             )
@@ -259,6 +308,9 @@ class PostgreSQLStorage(JobStorageAdapter):
             elif field == "next_run_time":
                 where_conditions.append("next_run_time = %s")
                 where_params.append(expected_value)
+            elif field == "updated_at":
+                where_conditions.append("updated_at = %s")
+                where_params.append(expected_value)
             else:
                 where_conditions.append("data->>%s = %s")
                 where_params.append(field)
@@ -266,7 +318,6 @@ class PostgreSQLStorage(JobStorageAdapter):
 
         updated_job_data = job_data.copy()
         updated_job_data.update(updates)  # type: ignore[typeddict-item]
-        updated_job_data["updated_at"] = utc_now().isoformat()  # type: ignore[typeddict-item]
 
         with self.conn.cursor() as cursor:
             where_clause = " AND ".join(where_conditions)
@@ -277,7 +328,7 @@ class PostgreSQLStorage(JobStorageAdapter):
                     status = %s,
                     next_run_time = %s,
                     metadata = %s,
-                    updated_at = NOW()
+                    updated_at = %s
                 WHERE {}
             """).format(
                 sql.Identifier(self.table_name),
@@ -291,6 +342,7 @@ class PostgreSQLStorage(JobStorageAdapter):
                     updated_job_data.get("status"),
                     updated_job_data.get("next_run_time"),
                     json.dumps(updated_job_data.get("metadata", {})),
+                    updated_job_data.get("updated_at"),
                     *where_params,
                 ),
             )
@@ -331,27 +383,7 @@ class PostgreSQLStorage(JobStorageAdapter):
         - next_run_time_lte: Jobs ready before this time
         - metadata.{key}: Metadata field matching (uses JSONB @> operator)
         """
-        conditions = []
-        params: list[Any] = []
-
-        if filters:
-            if "status" in filters:
-                conditions.append("status = %s")
-                params.append(filters["status"])
-
-            if "next_run_time_lte" in filters:
-                conditions.append("next_run_time <= %s")
-                params.append(filters["next_run_time_lte"])
-
-            if "updated_at_lte" in filters:
-                conditions.append("updated_at <= %s")
-                params.append(filters["updated_at_lte"])
-
-            for key, value in filters.items():
-                if key.startswith("metadata."):
-                    metadata_key = key.replace("metadata.", "")
-                    conditions.append("metadata @> %s::jsonb")
-                    params.append(json.dumps({metadata_key: value}))
+        conditions, params = self._build_filter_conditions(filters)
 
         where_clause = (
             sql.SQL("WHERE {}").format(sql.SQL(" AND ").join(sql.SQL(c) for c in conditions))
@@ -384,23 +416,7 @@ class PostgreSQLStorage(JobStorageAdapter):
 
     def count_jobs(self, filters: dict[str, Any] | None = None) -> int:
         """Count jobs matching filters."""
-        conditions = []
-        params: list[Any] = []
-
-        if filters:
-            if "status" in filters:
-                conditions.append("status = %s")
-                params.append(filters["status"])
-
-            if "next_run_time_lte" in filters:
-                conditions.append("next_run_time <= %s")
-                params.append(filters["next_run_time_lte"])
-
-            for key, value in filters.items():
-                if key.startswith("metadata."):
-                    metadata_key = key.replace("metadata.", "")
-                    conditions.append("metadata @> %s::jsonb")
-                    params.append(json.dumps({metadata_key: value}))
+        conditions, params = self._build_filter_conditions(filters)
 
         where_clause = (
             sql.SQL("WHERE {}").format(sql.SQL(" AND ").join(sql.SQL(c) for c in conditions))

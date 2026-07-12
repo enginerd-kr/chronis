@@ -95,23 +95,75 @@ All adapters must store and return these fields:
 
 ## Query Filters
 
-Common filter patterns used by Chronis:
+These filters are a **required, closed set**. Chronis depends on every one of them:
+
+| Filter | Meaning | Used by |
+|--------|---------|---------|
+| `status` | exact status match | polling for due jobs, stuck-job recovery |
+| `next_run_time_lte` | stored `next_run_time` <= value | polling for due jobs |
+| `next_run_time_gte` | stored `next_run_time` >= value | user queries |
+| `trigger_type` | exact trigger type match | user queries |
+| `updated_at_lte` | stored `updated_at` <= value | **stuck-job recovery** |
+| `metadata.<key>` | exact match inside `metadata` | multi-tenancy |
 
 ```python
 # Scheduler polling (most common)
 filters = {
     "status": "scheduled",
-    "next_run_time_lte": "2025-01-15T10:00:00Z"
+    "next_run_time_lte": "2026-01-15T10:00:00.000000+00:00",
+}
+
+# Stuck-job recovery: jobs whose owning process stopped heartbeating
+filters = {
+    "status": "running",
+    "updated_at_lte": "2026-01-15T09:55:00.000000+00:00",
 }
 
 # Multi-tenant filtering
 filters = {
     "metadata.tenant_id": "acme",
-    "status": "scheduled"
+    "status": "scheduled",
 }
 ```
 
-**Filter interpretation is adapter-specific.** Implement based on your storage capabilities.
+### An unknown filter MUST raise, never be ignored
+
+Ignoring a filter you don't recognise widens the result set, and Chronis acts on the
+result as if it *were* filtered. Drop `updated_at_lte` and stuck-job recovery sees every
+RUNNING job as orphaned: it hands healthy, still-running jobs to another worker and **the
+same job executes twice**. `JobStorageAdapter` gives you `self._reject_unknown_filters(filters)` —
+call it at the top of `query_jobs()`.
+
+### Timestamps are canonical UTC strings
+
+Every timestamp Chronis writes comes from `chronis.utils.time.canonical_utc`: UTC, explicit
+`+00:00` offset, microsecond precision — `2026-01-15T10:00:00.000000+00:00`. Store them
+**verbatim**. You may compare them lexicographically (that is what the canonical form is
+for), but never reformat: a `Z` suffix sorts *after* `+00:00`, so a reformatted value stops
+matching the bounds Chronis queries with, and due jobs silently stop firing.
+
+### `updated_at` belongs to Chronis — never stamp your own
+
+Chronis uses `updated_at` as a **liveness lease**: a running job's heartbeat refreshes it,
+and `updated_at_lte` is how Chronis finds jobs orphaned by a crashed process. If your
+adapter stamps its own clock on every write (`updated_at = NOW()`), every job looks freshly
+alive and crashed jobs are never recovered — and if your clock disagrees with Chronis's,
+live jobs look dead and get run a second time. Persist exactly the value you are given; if
+`updates` contains no `updated_at`, leave the stored one alone.
+
+## Verify your adapter: run the conformance suite
+
+Everything above is checked mechanically. Don't hand-verify it — inherit the suite:
+
+```python
+from chronis.testing import StorageAdapterContractTests
+
+class TestMyAdapter(StorageAdapterContractTests):
+    def make_adapter(self):
+        return MyAdapter(...)   # a clean, empty adapter instance
+```
+
+If it passes, your adapter is compatible. That suite, not this prose, is the contract.
 
 ## Implementation Examples
 

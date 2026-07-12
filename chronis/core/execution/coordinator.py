@@ -20,7 +20,13 @@ from chronis.core.state import JobStatus
 from chronis.core.state.enums import TriggerType
 from chronis.type_defs import JobUpdateData
 from chronis.utils.logging import ContextLogger
-from chronis.utils.time import get_timezone, parse_iso_datetime, utc_now
+from chronis.utils.time import (
+    canonical_utc,
+    canonical_utc_now,
+    get_timezone,
+    parse_iso_datetime,
+    utc_now,
+)
 
 
 class _OutcomeGate:
@@ -146,7 +152,7 @@ class ExecutionCoordinator:
         if not job_ids:
             return
 
-        now = utc_now().isoformat()
+        now = canonical_utc_now()
         for job_id in job_ids:
             try:
                 self.storage.update_job(job_id, {"updated_at": now})
@@ -301,7 +307,7 @@ class ExecutionCoordinator:
             else:
                 updates: JobUpdateData = {
                     "status": next_status.value,
-                    "updated_at": now.isoformat(),
+                    "updated_at": canonical_utc(now),
                 }
 
                 if job_data.get("retry_count", 0) > 0:
@@ -310,7 +316,7 @@ class ExecutionCoordinator:
                 original_scheduled_time = job_data.get("_original_scheduled_time")
                 if original_scheduled_time:
                     updates["last_scheduled_time"] = original_scheduled_time
-                    updates["last_run_time"] = now.isoformat()
+                    updates["last_run_time"] = canonical_utc(now)
 
                 self.storage.update_job(job_id, updates)
 
@@ -368,7 +374,7 @@ class ExecutionCoordinator:
             Tuple of (success, updated_job_data)
         """
         trigger_type = job_data["trigger_type"]
-        current_time_str = utc_now().isoformat()
+        current_time = utc_now()
 
         expected_values = {
             "status": JobStatus.SCHEDULED.value,
@@ -376,13 +382,15 @@ class ExecutionCoordinator:
 
         queue_next_run = job_data.get("next_run_time")
         if queue_next_run:
-            if queue_next_run > current_time_str:
+            # Compare instants, not strings. The CAS below still pins the stored string
+            # verbatim, but "is this job due?" must not depend on timestamp formatting.
+            if parse_iso_datetime(queue_next_run) > current_time:
                 return (False, None)
             expected_values["next_run_time"] = queue_next_run
 
         updates: JobUpdateData = {
             "status": JobStatus.RUNNING.value,
-            "updated_at": current_time_str,
+            "updated_at": canonical_utc(current_time),
         }
 
         if trigger_type != TriggerType.DATE.value:
@@ -405,7 +413,7 @@ class ExecutionCoordinator:
                 )
 
             if utc_time:
-                updates["next_run_time"] = utc_time.isoformat()
+                updates["next_run_time"] = canonical_utc(utc_time)
                 if local_time:
                     updates["next_run_time_local"] = local_time.isoformat()
 
@@ -427,7 +435,7 @@ class ExecutionCoordinator:
             job_id,
             {
                 "status": status.value,
-                "updated_at": utc_now().isoformat(),
+                "updated_at": canonical_utc_now(),
             },
         )
 
@@ -492,10 +500,10 @@ class ExecutionCoordinator:
                 job_id,
                 {
                     "retry_count": next_retry_count,
-                    "next_run_time": next_run_time.isoformat(),
+                    "next_run_time": canonical_utc(next_run_time),
                     "next_run_time_local": next_run_time_local.isoformat(),
                     "status": JobStatus.SCHEDULED.value,
-                    "updated_at": now.isoformat(),
+                    "updated_at": canonical_utc(now),
                 },
             )
 
