@@ -355,7 +355,7 @@ class TestNoSilentlyDeadJobs:
         그냥 SCHEDULED로 바꾸면 폴러의 시간 필터에 영원히 걸리지 않는 유령 job이 된다.
         """
         scheduler = self._scheduler()
-        job = scheduler.create_interval_job(func="f", job_id="ghost", seconds=60)
+        scheduler.create_interval_job(func="f", job_id="ghost", seconds=60)
 
         scheduler.pause_job("ghost")
         scheduler.storage.update_job("ghost", {"next_run_time": None})
@@ -369,7 +369,7 @@ class TestNoSilentlyDeadJobs:
     def test_resume_leaves_a_stale_next_run_time_alone(self):
         """지연된 next_run_time은 그대로 둔다 — 처리 여부는 misfire 정책의 몫."""
         scheduler = self._scheduler()
-        job = scheduler.create_interval_job(func="f", job_id="late", seconds=60)
+        scheduler.create_interval_job(func="f", job_id="late", seconds=60)
 
         stale = "2020-01-01T00:00:00.000000+00:00"
         scheduler.pause_job("late")
