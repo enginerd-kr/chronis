@@ -5,6 +5,7 @@ import pytest
 from chronis.adapters.lock.memory import InMemoryLock
 from chronis.adapters.storage.memory import InMemoryStorage
 from chronis.core.schedulers.polling_scheduler import PollingScheduler
+from chronis.utils.time import utc_now
 
 
 class TestPollingIntervalValidation:
@@ -228,3 +229,97 @@ class TestLivenessLeaseIsSeparateFromLockTTL:
                 polling_interval_seconds=10,
                 liveness_lease_seconds=5,
             )
+
+
+class TestHandlerRegistryLifecycle:
+    """Handler registries are keyed by job_id and nothing used to remove from them.
+
+    A long-lived process creating one-shot jobs with callbacks would accumulate an entry
+    per job, forever.
+    """
+
+    def _scheduler(self, storage=None):
+        return PollingScheduler(
+            storage_adapter=storage or InMemoryStorage(),
+            polling_interval_seconds=1,
+        )
+
+    def test_delete_job_drops_its_handlers(self):
+        """delete_job → 해당 job의 콜백도 레지스트리에서 제거."""
+        scheduler = self._scheduler()
+        scheduler.register_job_function("f", lambda **kwargs: None)
+
+        job = (
+            scheduler.config(job_id="doomed")
+            .every(seconds=60)
+            .config(
+                on_success=lambda job_id, info: None,
+                on_failure=lambda job_id, err, info: None,
+            )
+            .run("f")
+        )
+
+        assert job.job_id in scheduler._success_handler_registry
+        assert job.job_id in scheduler._failure_handler_registry
+
+        scheduler.delete_job(job.job_id)
+
+        assert job.job_id not in scheduler._success_handler_registry
+        assert job.job_id not in scheduler._failure_handler_registry
+
+    def test_completed_one_shot_job_drops_its_handlers(self):
+        """일회성 date job 완료(삭제) → 콜백도 함께 제거."""
+        import time
+        from datetime import UTC, datetime, timedelta
+
+        scheduler = self._scheduler()
+        scheduler.register_job_function("f", lambda **kwargs: None)
+
+        job = scheduler.create_date_job(
+            func="f",
+            job_id="one-shot",
+            run_date=datetime.now(UTC) + timedelta(seconds=1),
+            on_success=lambda job_id, info: None,
+        )
+        assert job.job_id in scheduler._success_handler_registry
+
+        scheduler.start()
+        time.sleep(3)
+        scheduler.stop()
+
+        assert scheduler.get_job("one-shot") is None  # deleted after running
+        assert "one-shot" not in scheduler._success_handler_registry
+
+
+class TestTimedOutJobReleasesItsQueueSlot:
+    """A timed-out sync job's thread is abandoned and may never return.
+
+    If the slot were only released when that thread finishes, the job would hold it
+    forever — and since the queue rejects duplicates, its own retry could never be
+    re-enqueued on this node.
+    """
+
+    def test_slot_is_released_when_the_timeout_fires(self):
+        import threading
+        import time
+
+        storage = InMemoryStorage()
+        scheduler = PollingScheduler(storage_adapter=storage, polling_interval_seconds=1)
+
+        release = threading.Event()
+        scheduler.register_job_function("hang", lambda **kwargs: release.wait(30))
+
+        job = scheduler.create_interval_job(func="hang", seconds=60, timeout_seconds=1)
+        storage.update_job(job.job_id, {"next_run_time": utc_now().isoformat()})
+
+        scheduler._job_queue.add_job(job.job_id)
+        scheduler._execute_queued_jobs()
+
+        time.sleep(2.5)  # timeout fires; the worker thread is still stuck in wait()
+
+        # The slot came back even though the job's thread has not returned
+        assert scheduler._job_queue.get_status()["in_flight_jobs"] == 0
+        assert scheduler._job_queue.add_job(job.job_id) is True
+
+        release.set()  # let the abandoned thread finish so the pool can shut down
+        scheduler.stop()

@@ -10,6 +10,8 @@ from datetime import datetime, timedelta
 from enum import Enum
 from typing import TYPE_CHECKING
 
+from chronis.core.defaults import DEFAULT_MISFIRE_THRESHOLD_SECONDS
+
 if TYPE_CHECKING:
     from chronis.type_defs import JobStorageData
 
@@ -81,7 +83,7 @@ class MisfireDetector:
             return False
 
         next_run_dt = datetime.fromisoformat(next_run)
-        threshold_seconds = job.get("misfire_threshold_seconds", 60)
+        threshold_seconds = job.get("misfire_threshold_seconds", DEFAULT_MISFIRE_THRESHOLD_SECONDS)
         threshold = timedelta(seconds=threshold_seconds)
 
         return next_run_dt + threshold < current_time
@@ -132,7 +134,7 @@ class MisfireDetector:
         next_run_dt = datetime.fromisoformat(next_run)
         delay = current_time - next_run_dt
 
-        threshold_seconds = job.get("misfire_threshold_seconds", 60)
+        threshold_seconds = job.get("misfire_threshold_seconds", DEFAULT_MISFIRE_THRESHOLD_SECONDS)
         threshold = timedelta(seconds=threshold_seconds)
 
         return delay if delay > threshold else None

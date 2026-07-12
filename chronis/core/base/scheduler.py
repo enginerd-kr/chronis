@@ -293,13 +293,21 @@ class BaseScheduler(ABC):
         """
         Delete job.
 
+        Its callbacks are dropped too — the handler registries are keyed by job_id and
+        nothing else removes from them, so they would otherwise grow forever.
+
         Args:
             job_id: Job ID
 
         Returns:
             Deletion success
         """
-        return self.storage.delete_job(job_id)
+        deleted = self.storage.delete_job(job_id)
+        if deleted:
+            with self._registry_lock:
+                self._failure_handler_registry.pop(job_id, None)
+                self._success_handler_registry.pop(job_id, None)
+        return deleted
 
     def pause_job(self, job_id: str) -> bool:
         """

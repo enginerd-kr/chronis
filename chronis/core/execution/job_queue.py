@@ -4,6 +4,8 @@ import threading
 from queue import Empty, Full, PriorityQueue
 from typing import Any
 
+from chronis.core.defaults import DEFAULT_PRIORITY
+
 
 class JobQueue:
     """
@@ -59,7 +61,7 @@ class JobQueue:
             total_in_flight = self._pending_queue.qsize() + len(self._in_flight_jobs)
         return max(0, self.max_queue_size - total_in_flight)
 
-    def add_job(self, job_id: str, priority: int = 5) -> bool:
+    def add_job(self, job_id: str, priority: int = DEFAULT_PRIORITY) -> bool:
         """
         Add job ID to pending queue with priority. Rejects duplicates.
 

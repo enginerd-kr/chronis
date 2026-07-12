@@ -7,6 +7,11 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
+from chronis.core.defaults import (
+    DEFAULT_MISFIRE_THRESHOLD_SECONDS,
+    DEFAULT_PRIORITY,
+    DEFAULT_RETRY_DELAY_SECONDS,
+)
 from chronis.core.misfire import MisfirePolicy
 from chronis.core.schedulers.next_run_calculator import NextRunTimeCalculator
 from chronis.core.state import JobStatus
@@ -41,11 +46,11 @@ class JobDefinition(BaseModel):
     on_failure: "OnFailureCallback | None" = None
     on_success: "OnSuccessCallback | None" = None
     max_retries: int = 0
-    retry_delay_seconds: int = 60
+    retry_delay_seconds: int = DEFAULT_RETRY_DELAY_SECONDS
     timeout_seconds: int | None = None
-    priority: int = 5
+    priority: int = DEFAULT_PRIORITY
     if_missed: Literal["skip", "run_once", "run_all"] | None = None
-    misfire_threshold_seconds: int = 60
+    misfire_threshold_seconds: int = DEFAULT_MISFIRE_THRESHOLD_SECONDS
 
     @field_validator("args", mode="before")
     @classmethod
@@ -164,12 +169,12 @@ class JobInfo:
     created_at: datetime
     updated_at: datetime
     max_retries: int = 0
-    retry_delay_seconds: int = 60
+    retry_delay_seconds: int = DEFAULT_RETRY_DELAY_SECONDS
     retry_count: int = 0
     timeout_seconds: int | None = None
-    priority: int = 5
+    priority: int = DEFAULT_PRIORITY
     if_missed: str | None = None
-    misfire_threshold_seconds: int = 60
+    misfire_threshold_seconds: int = DEFAULT_MISFIRE_THRESHOLD_SECONDS
     last_run_time: datetime | None = None
     last_scheduled_time: datetime | None = None
 
@@ -195,12 +200,14 @@ class JobInfo:
             created_at=datetime.fromisoformat(data["created_at"]),
             updated_at=datetime.fromisoformat(data["updated_at"]),
             max_retries=data.get("max_retries", 0),
-            retry_delay_seconds=data.get("retry_delay_seconds", 60),
+            retry_delay_seconds=data.get("retry_delay_seconds", DEFAULT_RETRY_DELAY_SECONDS),
             retry_count=data.get("retry_count", 0),
             timeout_seconds=data.get("timeout_seconds"),
-            priority=data.get("priority", 5),
+            priority=data.get("priority", DEFAULT_PRIORITY),
             if_missed=data.get("if_missed"),
-            misfire_threshold_seconds=data.get("misfire_threshold_seconds", 60),
+            misfire_threshold_seconds=data.get(
+                "misfire_threshold_seconds", DEFAULT_MISFIRE_THRESHOLD_SECONDS
+            ),
             last_run_time=(
                 datetime.fromisoformat(data["last_run_time"]) if data.get("last_run_time") else None
             ),

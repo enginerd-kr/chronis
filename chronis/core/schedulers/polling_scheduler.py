@@ -14,6 +14,11 @@ if TYPE_CHECKING:
 from chronis.adapters.base import JobStorageAdapter, LockAdapter
 from chronis.core.base.scheduler import BaseScheduler
 from chronis.core.common.exceptions import SchedulerError
+from chronis.core.defaults import (
+    DEFAULT_MISFIRE_THRESHOLD_SECONDS,
+    DEFAULT_PRIORITY,
+    DEFAULT_RETRY_DELAY_SECONDS,
+)
 from chronis.core.execution.callbacks import OnFailureCallback, OnSuccessCallback
 from chronis.core.execution.job_queue import JobQueue
 from chronis.core.jobs.definition import JobDefinition, JobInfo
@@ -343,7 +348,7 @@ class PollingScheduler(BaseScheduler):
                     job_id = job_data.get("job_id")
                     if not job_id:
                         continue
-                    priority = job_data.get("priority", 5)
+                    priority = job_data.get("priority", DEFAULT_PRIORITY)
                     if self._job_queue.add_job(job_id, priority):
                         added_count += 1
                     else:
@@ -398,7 +403,7 @@ class PollingScheduler(BaseScheduler):
         # Hash ensures each scheduler instance processes jobs in different order,
         # reducing lock contention in distributed environments
         def sort_key(job: Any) -> tuple[int, int, str]:
-            priority = job.get("priority", 5)
+            priority = job.get("priority", DEFAULT_PRIORITY)
             job_id = job.get("job_id", "")
             next_run = job.get("next_run_time", "")
 
@@ -528,11 +533,11 @@ class PollingScheduler(BaseScheduler):
         on_failure: OnFailureCallback | None = None,
         on_success: OnSuccessCallback | None = None,
         max_retries: int = 0,
-        retry_delay_seconds: int = 60,
+        retry_delay_seconds: int = DEFAULT_RETRY_DELAY_SECONDS,
         timeout_seconds: int | None = None,
-        priority: int = 5,
+        priority: int = DEFAULT_PRIORITY,
         if_missed: Literal["skip", "run_once", "run_all"] | None = None,
-        misfire_threshold_seconds: int = 60,
+        misfire_threshold_seconds: int = DEFAULT_MISFIRE_THRESHOLD_SECONDS,
     ) -> JobInfo:
         """Create interval job (runs repeatedly at fixed intervals)."""
         trigger_args = {
@@ -590,11 +595,11 @@ class PollingScheduler(BaseScheduler):
         on_failure: OnFailureCallback | None = None,
         on_success: OnSuccessCallback | None = None,
         max_retries: int = 0,
-        retry_delay_seconds: int = 60,
+        retry_delay_seconds: int = DEFAULT_RETRY_DELAY_SECONDS,
         timeout_seconds: int | None = None,
-        priority: int = 5,
+        priority: int = DEFAULT_PRIORITY,
         if_missed: Literal["skip", "run_once", "run_all"] | None = None,
-        misfire_threshold_seconds: int = 60,
+        misfire_threshold_seconds: int = DEFAULT_MISFIRE_THRESHOLD_SECONDS,
     ) -> JobInfo:
         """Create cron job (runs on specific date/time patterns)."""
         trigger_args = {
@@ -648,11 +653,11 @@ class PollingScheduler(BaseScheduler):
         on_failure: OnFailureCallback | None = None,
         on_success: OnSuccessCallback | None = None,
         max_retries: int = 0,
-        retry_delay_seconds: int = 60,
+        retry_delay_seconds: int = DEFAULT_RETRY_DELAY_SECONDS,
         timeout_seconds: int | None = None,
-        priority: int = 5,
+        priority: int = DEFAULT_PRIORITY,
         if_missed: Literal["skip", "run_once", "run_all"] | None = None,
-        misfire_threshold_seconds: int = 60,
+        misfire_threshold_seconds: int = DEFAULT_MISFIRE_THRESHOLD_SECONDS,
     ) -> JobInfo:
         """Create one-time job (runs once at specific date/time).
 
