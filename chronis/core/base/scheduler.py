@@ -41,7 +41,7 @@ class BaseScheduler(ABC):
     def __init__(
         self,
         storage_adapter: JobStorageAdapter,
-        lock_adapter: LockAdapter,
+        lock_adapter: LockAdapter | None = None,
         max_workers: int | None = None,
         lock_ttl_seconds: int = 300,
         verbose: bool = False,
@@ -54,7 +54,8 @@ class BaseScheduler(ABC):
 
         Args:
             storage_adapter: Job storage adapter (required)
-            lock_adapter: Distributed lock adapter (required)
+            lock_adapter: Distributed lock adapter (optional; the storage CAS, not the
+                lock, is what keeps execution exclusive)
             max_workers: Maximum number of worker threads (default: 20)
             lock_ttl_seconds: Lock TTL (seconds)
             verbose: Enable verbose logging (default: False)

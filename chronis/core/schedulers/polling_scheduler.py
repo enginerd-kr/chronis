@@ -101,9 +101,10 @@ class PollingScheduler(BaseScheduler):
     def __init__(
         self,
         storage_adapter: JobStorageAdapter,
-        lock_adapter: LockAdapter,
+        lock_adapter: LockAdapter | None = None,
         polling_interval_seconds: int = 1,
         lock_ttl_seconds: int = 300,
+        liveness_lease_seconds: int | None = None,
         max_workers: int | None = None,
         max_queue_size: int | None = None,
         executor_interval_seconds: int | None = None,
@@ -117,12 +118,23 @@ class PollingScheduler(BaseScheduler):
 
         Args:
             storage_adapter: Job storage adapter (required)
-            lock_adapter: Distributed lock adapter (required)
+            lock_adapter: Distributed lock adapter (optional). Exclusive execution comes
+                from the storage compare-and-swap, not from this lock — without one, workers
+                simply race the CAS and the losers skip the job. Supply one to spare them
+                that wasted round-trip under contention.
             polling_interval_seconds: Polling interval (seconds)
-            lock_ttl_seconds: Lock TTL (seconds)
+            lock_ttl_seconds: TTL of the claim lock (seconds). Core holds that lock only
+                across the claim itself, so this is a safety net for a worker that dies
+                mid-claim — not a bound on how long a job may run.
+            liveness_lease_seconds: How long a running job may go without a heartbeat before
+                it is presumed orphaned by a dead process and handed to another worker
+                (default: lock_ttl_seconds). Heartbeats are sent every lease/3, and recovery
+                triggers at 2x lease. Raise it if your storage writes are slow or your jobs
+                tolerate a slower failover; it does not need to relate to job duration, since
+                a live job keeps heartbeating however long it runs.
             max_workers: Maximum number of worker threads (default: 20)
             max_queue_size: Maximum queue size for backpressure control (default: max_workers * 5)
-            executor_interval_seconds: Executor check interval (default: min(1, polling_interval / 2))
+            executor_interval_seconds: Executor check interval (default: max(1, polling_interval / 2))
             verbose: Enable verbose logging (default: False)
             logger: Custom logger (uses default if None)
             on_failure: Global failure handler for all jobs (optional)
@@ -137,10 +149,17 @@ class PollingScheduler(BaseScheduler):
             raise ValueError(
                 f"polling_interval_seconds should not exceed {self.MAX_POLLING_INTERVAL}"
             )
-        if lock_ttl_seconds < polling_interval_seconds * 2:
+
+        lease_seconds = (
+            liveness_lease_seconds if liveness_lease_seconds is not None else lock_ttl_seconds
+        )
+        # A lease shorter than a couple of polls would expire between heartbeats and get
+        # a healthy job reclaimed — the very duplicate execution the lease exists to prevent.
+        if lease_seconds < polling_interval_seconds * 2:
             raise ValueError(
-                "lock_ttl_seconds should be at least 2x polling_interval_seconds "
-                "to prevent premature lock expiration"
+                "liveness_lease_seconds should be at least 2x polling_interval_seconds, "
+                "otherwise a running job's lease can lapse between heartbeats and the job "
+                "gets reclaimed while it is still running"
             )
 
         super().__init__(
@@ -155,13 +174,14 @@ class PollingScheduler(BaseScheduler):
         )
 
         self.polling_interval_seconds = polling_interval_seconds
+        self.liveness_lease_seconds = lease_seconds
         self.max_queue_size = max_queue_size or (self.max_workers * 5)
         self.executor_interval_seconds = executor_interval_seconds or max(
             1, polling_interval_seconds / 2
         )
-        # Several beats must fit inside the stuck-job cutoff (2x lock_ttl) so a live
-        # job is never mistaken for one orphaned by a dead process.
-        self.heartbeat_interval_seconds = max(1, lock_ttl_seconds / 3)
+        # Several beats must fit inside the recovery cutoff (2x lease) so a live job is
+        # never mistaken for one orphaned by a dead process.
+        self.heartbeat_interval_seconds = max(1, lease_seconds / 3)
 
         self._job_queue = JobQueue(max_queue_size=self.max_queue_size)
         self._node_id = str(uuid.uuid4())
@@ -258,12 +278,13 @@ class PollingScheduler(BaseScheduler):
     def _recover_stuck_jobs(self) -> None:
         """Detect and recover jobs left in RUNNING state by a crashed process.
 
-        A job is considered orphaned only once its updated_at has gone stale. Live jobs
-        keep theirs fresh via ExecutionCoordinator.heartbeat(), so a long-running job is
-        never reclaimed while it is still executing.
+        A job is considered orphaned only once its updated_at has gone stale — i.e. its
+        liveness lease lapsed. Live jobs keep theirs fresh via
+        ExecutionCoordinator.heartbeat(), so a long-running job is never reclaimed while it
+        is still executing, however long it runs.
         """
         try:
-            cutoff = canonical_utc(utc_now() - timedelta(seconds=self.lock_ttl_seconds * 2))
+            cutoff = canonical_utc(utc_now() - timedelta(seconds=self.liveness_lease_seconds * 2))
             stuck_jobs = self.storage.query_jobs(
                 filters={"status": "running", "updated_at_lte": cutoff},
                 limit=10,

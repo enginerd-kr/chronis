@@ -385,11 +385,18 @@ class LockAdapter(ABC):
     """
     Distributed lock adapter abstract class.
 
-    Backend-agnostic interface supporting:
-    - Lock ownership tracking (token-based)
-    - Atomic operations (verify ownership before release/extend)
-    - TTL extension for long-running jobs
-    - Optional blocking mode with timeout
+    **The lock is an optimization, not the safety mechanism.** Correctness comes from
+    :meth:`JobStorageAdapter.compare_and_swap_job`: exactly one worker wins the atomic
+    SCHEDULED→RUNNING transition, so a job cannot run twice even with no lock at all. The
+    lock only stops every worker from stampeding the same job and losing the CAS race, and
+    core holds it just across the claim — milliseconds — never for the job's execution.
+
+    That means a scheduler can run with ``lock_adapter=None`` (CAS-only), and that only two
+    methods are required:
+
+    - :meth:`acquire` and :meth:`release` — required.
+    - :meth:`extend` and :meth:`reset` — optional. Core never calls them; they exist for
+      operational tooling. The defaults return False.
     """
 
     @abstractmethod
@@ -495,7 +502,6 @@ class LockAdapter(ABC):
         """
         pass
 
-    @abstractmethod
     def extend(
         self,
         lock_key: str,
@@ -503,14 +509,18 @@ class LockAdapter(ABC):
         owner_id: str | None = None,
     ) -> bool:
         """
-        Extend lock TTL (for long-running jobs).
+        Extend lock TTL. OPTIONAL — core never calls this.
 
         ┌──────────────────────────────────────────────────────────────┐
         │                   IMPLEMENTATION CONTRACT                     │
         ├──────────────────────────────────────────────────────────────┤
-        │ WHO IMPLEMENTS: Lock adapter developer                       │
-        │ WHO CALLS:      Chronis Core, user code                      │
-        │ WHEN CALLED:    During job execution to prevent TTL expiry   │
+        │ WHO IMPLEMENTS: Lock adapter developer (OPTIONAL)            │
+        │ WHO CALLS:      User/operational code only                   │
+        │ WHEN CALLED:    Never by core — it holds locks for ms, and   │
+        │                 job liveness is tracked via updated_at       │
+        │                 heartbeats, not lock TTL                     │
+        │                                                              │
+        │ DEFAULT IMPLEMENTATION: returns False (not supported)        │
         └──────────────────────────────────────────────────────────────┘
 
         Implementation Requirements (ALL backends):
@@ -534,8 +544,9 @@ class LockAdapter(ABC):
             - Owner mismatch (not our lock)
 
         Use Case:
-            Long-running jobs that exceed initial TTL can extend the lock
-            to prevent it from expiring while still working.
+            Operational tooling that holds a lock across work of its own. Core does not:
+            it releases the claim lock as soon as the job is handed to a worker, and a
+            long-running job stays protected by its updated_at heartbeat instead.
 
         Example:
             >>> lock_adapter.acquire("job-123", ttl_seconds=60)
@@ -544,19 +555,20 @@ class LockAdapter(ABC):
             >>> # Continue working...
             >>> lock_adapter.release("job-123")
         """
-        pass
+        return False
 
-    @abstractmethod
     def reset(self, lock_key: str) -> bool:
         """
-        Forcibly delete lock (crash recovery).
+        Forcibly delete lock (crash recovery). OPTIONAL — core never calls this.
 
         ┌──────────────────────────────────────────────────────────────┐
         │                   IMPLEMENTATION CONTRACT                     │
         ├──────────────────────────────────────────────────────────────┤
-        │ WHO IMPLEMENTS: Lock adapter developer                       │
-        │ WHO CALLS:      Admin/maintenance tools                      │
+        │ WHO IMPLEMENTS: Lock adapter developer (OPTIONAL)            │
+        │ WHO CALLS:      Admin/maintenance tools only                 │
         │ WHEN CALLED:    Cleanup of orphaned locks after crashes      │
+        │                                                              │
+        │ DEFAULT IMPLEMENTATION: returns False (not supported)        │
         └──────────────────────────────────────────────────────────────┘
 
         Implementation Requirements:
@@ -579,4 +591,4 @@ class LockAdapter(ABC):
             >>> # After application crash, cleanup orphaned locks
             >>> lock_adapter.reset("job-123")
         """
-        pass
+        return False

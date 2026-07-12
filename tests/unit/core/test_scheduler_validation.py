@@ -128,3 +128,103 @@ class TestRestartAfterStop:
         scheduler.stop()
 
         assert len(runs) > 0
+
+
+class TestLockIsOptional:
+    """The storage CAS keeps execution exclusive; the lock only reduces contention.
+
+    So a scheduler must work with no lock adapter at all — and must still never run the
+    same job twice, even with several schedulers sharing one storage.
+    """
+
+    def test_scheduler_runs_without_a_lock_adapter(self):
+        """lock_adapter 미지정 → CAS-only 모드로 정상 실행."""
+        import time
+
+        storage = InMemoryStorage()
+        scheduler = PollingScheduler(storage_adapter=storage, polling_interval_seconds=1)
+        runs = []
+        scheduler.register_job_function("f", lambda **kwargs: runs.append(1))
+
+        scheduler.create_interval_job(func="f", seconds=1)
+        scheduler.start()
+        time.sleep(3)
+        scheduler.stop()
+
+        assert scheduler.lock is None
+        assert len(runs) > 0
+
+    def test_no_duplicate_execution_across_schedulers_without_lock(self):
+        """락 없이 여러 스케줄러가 같은 storage를 공유해도 중복 실행 없음 (CAS가 방어)."""
+        import threading
+        import time
+
+        storage = InMemoryStorage()
+        runs = []
+        counter_lock = threading.Lock()
+
+        def work(**kwargs):
+            with counter_lock:
+                runs.append(1)
+            time.sleep(0.05)
+
+        schedulers = []
+        for _ in range(3):
+            s = PollingScheduler(storage_adapter=storage, polling_interval_seconds=1)
+            s.register_job_function("work", work)
+            schedulers.append(s)
+
+        schedulers[0].create_interval_job(func="work", job_id="shared", seconds=2)
+
+        for s in schedulers:
+            s.start()
+        time.sleep(5)
+        for s in schedulers:
+            s.stop()
+
+        # ~5s at a 2s interval is 2-3 runs; 3 unguarded pods would produce ~3x that
+        assert 0 < len(runs) <= 3
+
+
+class TestLivenessLeaseIsSeparateFromLockTTL:
+    """lock_ttl_seconds used to silently control three unrelated durations.
+
+    Lowering it (reasonable — core holds the lock for milliseconds) also tightened the
+    liveness lease, moving the scheduler closer to reclaiming jobs that were still running.
+    """
+
+    def test_lease_defaults_to_lock_ttl(self):
+        """liveness_lease_seconds 미지정 → 기존 동작 보존 (lock_ttl에서 유도)."""
+        scheduler = PollingScheduler(
+            storage_adapter=InMemoryStorage(),
+            lock_adapter=InMemoryLock(),
+            polling_interval_seconds=1,
+            lock_ttl_seconds=60,
+        )
+
+        assert scheduler.liveness_lease_seconds == 60
+        assert scheduler.heartbeat_interval_seconds == 20  # lease / 3
+
+    def test_lease_is_independent_of_lock_ttl(self):
+        """짧은 락 TTL이 더 이상 하트비트/복구 임계값을 끌어내리지 않음."""
+        scheduler = PollingScheduler(
+            storage_adapter=InMemoryStorage(),
+            lock_adapter=InMemoryLock(),
+            polling_interval_seconds=1,
+            lock_ttl_seconds=5,  # the lock is only held across the claim
+            liveness_lease_seconds=300,  # but a job may run far longer than that
+        )
+
+        assert scheduler.lock_ttl_seconds == 5
+        assert scheduler.liveness_lease_seconds == 300
+        assert scheduler.heartbeat_interval_seconds == 100
+
+    def test_lease_shorter_than_two_polls_is_rejected(self):
+        """폴링 2회보다 짧은 lease → 하트비트 사이에 만료되어 실행 중인 job이 회수됨."""
+        with pytest.raises(ValueError, match="liveness_lease_seconds"):
+            PollingScheduler(
+                storage_adapter=InMemoryStorage(),
+                lock_adapter=InMemoryLock(),
+                polling_interval_seconds=10,
+                liveness_lease_seconds=5,
+            )

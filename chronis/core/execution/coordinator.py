@@ -57,12 +57,16 @@ class ExecutionCoordinator:
     Manages the job lifecycle: CAS claiming, lock management, status transitions,
     retry scheduling, and callback invocation. Delegates actual function execution
     to JobExecutor.
+
+    The storage CAS is what makes execution exclusive — exactly one worker wins the
+    SCHEDULED→RUNNING swap. The lock is optional (``lock=None``) and only spares the losers
+    the wasted round-trip.
     """
 
     def __init__(
         self,
         storage: JobStorageAdapter,
-        lock: LockAdapter,
+        lock: LockAdapter | None,
         executor: ThreadPoolExecutor,
         function_registry: dict[str, Callable],
         failure_handler_registry: dict[str, OnFailureCallback],
@@ -161,11 +165,18 @@ class ExecutionCoordinator:
 
     @contextmanager
     def _acquire_lock_context(self, lock_key: str) -> Generator[bool, None, None]:
-        """Context manager for lock acquisition and release with retry.
+        """Hold the claim lock across one CAS attempt.
+
+        With no lock adapter configured, this yields True and the CAS alone decides the
+        winner — the lock never provided the exclusion, it only kept losers from racing.
 
         Adapter errors are contained here: a failed acquire yields False rather than
         propagating, so a lock backend hiccup cannot abort the caller's whole batch.
         """
+        if self.lock is None:
+            yield True
+            return
+
         lock_acquired = False
         try:
             lock_acquired = self.lock.acquire(lock_key, self.lock_ttl_seconds, blocking=False)
@@ -524,7 +535,8 @@ class ExecutionCoordinator:
     )
     def _release_lock_with_retry(self, lock_key: str) -> None:
         """Release lock with automatic retry and jitter."""
-        self.lock.release(lock_key)
+        if self.lock is not None:
+            self.lock.release(lock_key)
 
     def _try_release_lock(self, lock_key: str) -> None:
         """Try to release lock, swallowing any error.
