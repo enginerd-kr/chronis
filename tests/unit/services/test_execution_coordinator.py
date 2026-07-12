@@ -7,7 +7,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from chronis.core.execution.coordinator import ExecutionCoordinator
+from chronis.core.execution.coordinator import ExecutionCoordinator, _OutcomeGate
 from chronis.core.execution.job_executor import JobExecutor
 from chronis.core.state import JobStatus
 
@@ -990,3 +990,38 @@ class TestRetryExponentialBackoff:
         nrt = datetime.fromisoformat(updates["next_run_time"])
         delay = (nrt - datetime.now(UTC)).total_seconds()
         assert 3595 <= delay <= 3605
+
+
+class TestOutcomeGate:
+    """A timed job has two racing deciders: the worker thread and the timeout Timer.
+
+    Exactly one may write the outcome, otherwise a job that succeeded just under its
+    timeout gets overwritten as FAILED (terminal for recurring jobs).
+    """
+
+    def test_only_first_caller_claims(self):
+        """claim()은 최초 1회만 True."""
+        gate = _OutcomeGate()
+
+        assert gate.claim() is True
+        assert gate.claim() is False
+        assert gate.claim() is False
+
+    def test_exactly_one_claim_under_concurrency(self):
+        """동시에 여러 스레드가 claim해도 정확히 하나만 성공."""
+        gate = _OutcomeGate()
+        winners = []
+        start = threading.Barrier(8)
+
+        def contend():
+            start.wait()
+            if gate.claim():
+                winners.append(1)
+
+        threads = [threading.Thread(target=contend) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert len(winners) == 1

@@ -7,6 +7,7 @@ import pytest
 
 from chronis import InMemoryLock, InMemoryStorage, PollingScheduler
 from chronis.core.state import JobStatus
+from chronis.utils.time import utc_now
 
 
 @pytest.mark.integration
@@ -163,3 +164,70 @@ class TestJobTimeout:
         result = scheduler.get_job(job.job_id)
         assert result is not None
         assert result.status == JobStatus.SCHEDULED
+
+
+@pytest.mark.integration
+class TestTimeoutDoesNotOverwriteSuccess:
+    """The timeout Timer must not overwrite an outcome the worker already decided.
+
+    The Timer stays armed while post-execution handling (storage write + callbacks) runs.
+    Before the outcome gate, a job that finished just under its timeout could still be
+    flipped to FAILED here — terminal for a recurring job, since only SCHEDULED jobs are
+    ever polled again.
+    """
+
+    def _scheduler(self, storage, events):
+        return PollingScheduler(
+            storage_adapter=storage,
+            lock_adapter=InMemoryLock(),
+            polling_interval_seconds=1,
+            on_success=lambda job_id, info: events.append("success"),
+            on_failure=lambda job_id, err, info: events.append("failure"),
+        )
+
+    def test_success_during_slow_post_processing_is_not_flipped_to_failed(self):
+        """타임아웃 직전 성공 + 느린 후처리 → 타이머가 발화해도 FAILED로 뒤집히지 않음."""
+        storage = InMemoryStorage()
+        events = []
+        scheduler = self._scheduler(storage, events)
+        scheduler.register_job_function("quick_job", lambda: None)
+
+        job = scheduler.create_interval_job(func="quick_job", seconds=30, timeout_seconds=1)
+
+        # Success handling outlives the 1s timeout, so the Timer fires mid-handling.
+        original_handle_success = scheduler._execution_coordinator._handle_job_success
+
+        def slow_success(job_data, job_logger):
+            time.sleep(2)
+            original_handle_success(job_data, job_logger)
+
+        scheduler._execution_coordinator._handle_job_success = slow_success
+
+        storage.update_job(job.job_id, {"next_run_time": utc_now().isoformat()})  # due now
+        scheduler._job_queue.add_job(job.job_id)
+        scheduler._execute_queued_jobs()
+        time.sleep(4)
+        scheduler.stop()
+
+        assert events == ["success"]
+        result = scheduler.get_job(job.job_id)
+        assert result.status == JobStatus.SCHEDULED
+
+    def test_genuine_timeout_still_fails_the_job(self):
+        """실제로 타임아웃을 초과한 job은 여전히 FAILED + on_failure만 호출."""
+        storage = InMemoryStorage()
+        events = []
+        scheduler = self._scheduler(storage, events)
+        scheduler.register_job_function("slow_job", lambda: time.sleep(3))
+
+        job = scheduler.create_interval_job(func="slow_job", seconds=30, timeout_seconds=1)
+
+        storage.update_job(job.job_id, {"next_run_time": utc_now().isoformat()})  # due now
+        scheduler._job_queue.add_job(job.job_id)
+        scheduler._execute_queued_jobs()
+        time.sleep(4)
+        scheduler.stop()
+
+        assert events == ["failure"]
+        result = scheduler.get_job(job.job_id)
+        assert result.status == JobStatus.FAILED

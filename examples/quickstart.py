@@ -1,7 +1,7 @@
 """Chronis Quick Start Example - Simplified API."""
 
 import time
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 from chronis import (
     InMemoryLock,
@@ -80,8 +80,9 @@ def main():
     print(f"   ✓ Created interval job: {job3.name}")
     print(f"     ID: {job3.job_id} (auto-generated)\n")
 
-    # Date job - runs once after 30 seconds
-    future_time = datetime.now() + timedelta(seconds=30)
+    # Date job - runs once after 30 seconds.
+    # Pass an aware datetime: a naive one is read in the job's timezone (UTC by default).
+    future_time = datetime.now(UTC) + timedelta(seconds=30)
     job4 = scheduler.create_date_job(
         func="send_email",
         run_date=future_time,
