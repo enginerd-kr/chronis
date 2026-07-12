@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from chronis.core.common.exceptions import FunctionNotRegisteredError
@@ -22,6 +23,7 @@ class JobExecutor:
         self,
         function_registry: dict[str, Callable],
         logger: ContextLogger,
+        async_io_workers: int = 4,
     ) -> None:
         self.function_registry = function_registry
         self.logger = logger
@@ -29,6 +31,8 @@ class JobExecutor:
         self._async_loop: asyncio.AbstractEventLoop | None = None
         self._async_thread: threading.Thread | None = None
         self._async_lock = threading.Lock()
+        self._async_io_workers = async_io_workers
+        self._async_io_executor: ThreadPoolExecutor | None = None
 
     def is_async(self, func_name: str) -> bool:
         """Check if a registered function is async."""
@@ -85,11 +89,25 @@ class JobExecutor:
             await coro
 
     def ensure_async_loop(self) -> asyncio.AbstractEventLoop:
-        """Get or create the shared event loop for async jobs (thread-safe)."""
+        """Get or create the shared event loop for async jobs (thread-safe).
+
+        The loop gets an executor we own and name. An async job's post-execution work
+        (storage writes, callbacks) is blocking, so it is pushed off the loop with
+        run_in_executor — which, left to itself, would silently spin up asyncio's *default*
+        executor: an unnamed pool, sized by a rule of thumb, that nothing in Chronis
+        configures or shuts down.
+        """
         if self._async_loop is None or self._async_loop.is_closed():
             with self._async_lock:
                 if self._async_loop is None or self._async_loop.is_closed():
                     self._async_loop = asyncio.new_event_loop()
+
+                    self._async_io_executor = ThreadPoolExecutor(
+                        max_workers=self._async_io_workers,
+                        thread_name_prefix="chronis-async-io-",
+                    )
+                    self._async_loop.set_default_executor(self._async_io_executor)
+
                     self._async_thread = threading.Thread(
                         target=self._async_loop.run_forever,
                         daemon=True,
@@ -138,5 +156,9 @@ class JobExecutor:
         self._async_loop.close()
         self._async_loop = None
         self._async_thread = None
+
+        if self._async_io_executor is not None:
+            self._async_io_executor.shutdown(wait=wait)
+            self._async_io_executor = None
 
         return drained

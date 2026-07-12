@@ -236,9 +236,9 @@ class PollingScheduler(BaseScheduler):
 
         Returns:
             Dictionary with shutdown status:
-            - sync_jobs_completed: Whether the worker pool drained. A job abandoned by a
-              timeout may still be running — its thread cannot be killed — so this reports
-              that the pool shut down, not that every thread is gone.
+            - sync_jobs_completed: Whether every live worker thread finished. Threads
+              abandoned by a timeout are not waited on — they cannot be killed and may run
+              forever — so this says nothing about them. get_worker_status() counts them.
             - async_jobs_completed: Whether every in-flight async job finished. False if the
               60s drain timed out and jobs were abandoned.
             - was_running: Whether scheduler was running before stop
@@ -256,16 +256,31 @@ class PollingScheduler(BaseScheduler):
 
         self._runner.shutdown(wait=True)
         async_drained = self._execution_coordinator.shutdown_async(wait=True)
-        self._executor.shutdown(wait=True, cancel_futures=False)
+        sync_drained = self._workers.shutdown(wait=True)
         self._executor_shutdown = True
 
         self._running = False
 
         return {
-            "sync_jobs_completed": True,
+            "sync_jobs_completed": sync_drained,
             "async_jobs_completed": async_drained,
             "was_running": True,
         }
+
+    def get_worker_status(self) -> dict[str, int]:
+        """
+        Execution capacity, for monitoring.
+
+        Returns:
+            - max_workers: The configured cap on jobs running at once (sync and async)
+            - in_use: Jobs currently holding capacity
+            - available: Capacity left
+            - abandoned_threads: Threads left behind by timed-out sync jobs. Their capacity
+              was returned, but the threads themselves cannot be killed and may still be
+              running. A number that keeps climbing means jobs are hanging past their
+              timeout — the leak is in the job, not the scheduler.
+        """
+        return self._workers.stats()
 
     def get_queue_status(self) -> dict[str, Any]:
         """
@@ -821,7 +836,13 @@ class PollingScheduler(BaseScheduler):
             timezone: Timezone for scheduling
             retry: Maximum retry attempts
             retry_delay: Delay between retries in seconds
-            timeout: Execution timeout in seconds
+            timeout: Execution timeout in seconds. What a timeout *does* depends on the
+                function: an async job is genuinely cancelled, while a sync job cannot be
+                — Python has no safe way to stop a thread — so it is marked failed and its
+                thread is left running. Either way the job raises JobTimeoutError and takes
+                the normal retry / on_failure path. Abandoned threads are counted by
+                scheduler.get_worker_status()['abandoned_threads']; a number that keeps
+                climbing means jobs are hanging well past their timeout.
             priority: Job priority (0-10, higher = more urgent)
             metadata: Custom metadata dict
 

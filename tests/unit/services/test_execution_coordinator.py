@@ -9,12 +9,25 @@ import pytest
 
 from chronis.core.execution.coordinator import ClaimedJob, ExecutionCoordinator, _OutcomeGate
 from chronis.core.execution.job_executor import JobExecutor
+from chronis.core.execution.worker_pool import Slot, WorkerPool
 from chronis.core.state import JobStatus
 
 
 def claimed(job_data, original_scheduled_time=None):
     """Wrap a raw storage row as a ClaimedJob, as _try_claim_job_with_cas would."""
     return ClaimedJob(data=job_data, original_scheduled_time=original_scheduled_time)
+
+
+def a_slot(pool=None):
+    """Reserve real capacity, as try_execute does before handing a job to _trigger_execution."""
+    slot = (pool or WorkerPool(max_workers=4)).reserve()
+    assert slot is not None
+    return slot
+
+
+def mock_slot():
+    """A stand-in slot, so a test can see whether the job was handed to a worker thread."""
+    return Mock(spec=Slot)
 
 
 class TestTriggerExecutionLogging:
@@ -25,7 +38,7 @@ class TestTriggerExecutionLogging:
         coordinator = ExecutionCoordinator(
             storage=Mock(),
             lock=Mock(),
-            executor=Mock(),
+            workers=WorkerPool(max_workers=4),
             function_registry={},
             failure_handler_registry={},
             success_handler_registry={},
@@ -36,23 +49,22 @@ class TestTriggerExecutionLogging:
         )
 
         coordinator._update_job_status = Mock()
-        coordinator.executor.submit = Mock(return_value=Mock(add_done_callback=Mock()))
 
         job_logger = Mock()
-        coordinator._trigger_execution(claimed({"job_id": "test-1"}), job_logger, Mock())
+        coordinator._trigger_execution(claimed({"job_id": "test-1"}), job_logger, Mock(), a_slot())
 
         # Verify info was NOT called
         job_logger.info.assert_not_called()
 
     def test_exception_during_trigger_is_logged(self):
         """Test that exception during execution trigger is logged."""
-        executor_mock = Mock()
-        executor_mock.submit.side_effect = Exception("Submit failed")
+        failing_slot = mock_slot()
+        failing_slot.run.side_effect = Exception("Submit failed")
 
         coordinator = ExecutionCoordinator(
             storage=Mock(),
             lock=Mock(),
-            executor=executor_mock,
+            workers=WorkerPool(max_workers=4),
             function_registry={},
             failure_handler_registry={},
             success_handler_registry={},
@@ -65,7 +77,9 @@ class TestTriggerExecutionLogging:
 
         # Should raise exception and rollback
         with pytest.raises(Exception, match="Submit failed"):
-            coordinator._trigger_execution(claimed({"job_id": "test-1"}), job_logger, Mock())
+            coordinator._trigger_execution(
+                claimed({"job_id": "test-1"}), job_logger, Mock(), failing_slot
+            )
 
         # Verify warning was logged (rollback message)
         job_logger.warning.assert_called_once()
@@ -85,7 +99,7 @@ class TestExecuteInBackgroundRetryLogic:
         coordinator = ExecutionCoordinator(
             storage=storage_mock,
             lock=Mock(),
-            executor=Mock(),
+            workers=WorkerPool(max_workers=4),
             function_registry={"test_func": lambda: None},
             failure_handler_registry={},
             success_handler_registry={},
@@ -145,7 +159,7 @@ class TestScheduleRetryErrorHandling:
         coordinator = ExecutionCoordinator(
             storage=storage_mock,
             lock=Mock(),
-            executor=Mock(),
+            workers=WorkerPool(max_workers=4),
             function_registry={},
             failure_handler_registry={},
             success_handler_registry={},
@@ -183,7 +197,7 @@ class TestCallbackExceptionHandling:
         coordinator = ExecutionCoordinator(
             storage=Mock(),
             lock=Mock(),
-            executor=Mock(),
+            workers=WorkerPool(max_workers=4),
             function_registry={},
             failure_handler_registry={},
             success_handler_registry={"test-1": failing_callback},
@@ -224,7 +238,7 @@ class TestCallbackExceptionHandling:
         coordinator = ExecutionCoordinator(
             storage=Mock(),
             lock=Mock(),
-            executor=Mock(),
+            workers=WorkerPool(max_workers=4),
             function_registry={},
             failure_handler_registry={},
             success_handler_registry={},
@@ -260,7 +274,7 @@ class TestCallbackExceptionHandling:
         coordinator = ExecutionCoordinator(
             storage=Mock(),
             lock=Mock(),
-            executor=Mock(),
+            workers=WorkerPool(max_workers=4),
             function_registry={},
             failure_handler_registry={"test-1": failing_callback},
             success_handler_registry={},
@@ -299,7 +313,7 @@ class TestCallbackExceptionHandling:
         coordinator = ExecutionCoordinator(
             storage=Mock(),
             lock=Mock(),
-            executor=Mock(),
+            workers=WorkerPool(max_workers=4),
             function_registry={},
             failure_handler_registry={},
             success_handler_registry={},
@@ -330,19 +344,17 @@ class TestCallbackExceptionHandling:
 class TestExecutorSubmitRollback:
     """Test executor submit failure rollback behavior."""
 
-    def test_trigger_execution_rolls_back_on_submit_failure(self):
-        """ThreadPool submit 실패 시 SCHEDULED로 복구."""
-        # Mock storage
+    def test_trigger_execution_rolls_back_on_start_failure(self):
+        """job을 시작조차 못 하면 SCHEDULED로 복구."""
         storage_mock = Mock()
 
-        # Mock executor that raises on submit
-        executor_mock = Mock()
-        executor_mock.submit.side_effect = RuntimeError("ThreadPool is shutting down")
+        failing_slot = mock_slot()
+        failing_slot.run.side_effect = RuntimeError("ThreadPool is shutting down")
 
         coordinator = ExecutionCoordinator(
             storage=storage_mock,
             lock=Mock(),
-            executor=executor_mock,
+            workers=WorkerPool(max_workers=4),
             function_registry={},
             failure_handler_registry={},
             success_handler_registry={},
@@ -360,7 +372,7 @@ class TestExecutorSubmitRollback:
 
         # Should raise RuntimeError
         with pytest.raises(RuntimeError, match="ThreadPool is shutting down"):
-            coordinator._trigger_execution(claimed(job_data), job_logger, Mock())
+            coordinator._trigger_execution(claimed(job_data), job_logger, Mock(), failing_slot)
 
         # Verify status update - only one call for rollback
         # (RUNNING update now happens in try_execute before calling _trigger_execution)
@@ -382,14 +394,11 @@ class TestExecutorSubmitRollback:
     def test_trigger_execution_succeeds_normally(self):
         """정상적인 경우 rollback 발생 안 함."""
         storage_mock = Mock()
-        executor_mock = Mock()
-        future_mock = Mock()
-        executor_mock.submit.return_value = future_mock
 
         coordinator = ExecutionCoordinator(
             storage=storage_mock,
             lock=Mock(),
-            executor=executor_mock,
+            workers=WorkerPool(max_workers=4),
             function_registry={},
             failure_handler_registry={},
             success_handler_registry={},
@@ -401,20 +410,16 @@ class TestExecutorSubmitRollback:
 
         job_data = {"job_id": "test-1", "status": "scheduled"}
         job_logger = Mock()
+        slot = mock_slot()
 
         # Should not raise
-        coordinator._trigger_execution(claimed(job_data), job_logger, Mock())
+        coordinator._trigger_execution(claimed(job_data), job_logger, Mock(), slot)
 
+        slot.run.assert_called_once()  # handed to a worker thread
         # RUNNING update는 이제 try_execute에서 발생하므로, _trigger_execution에서는 없어야 함
         assert storage_mock.update_job.call_count == 0
 
-        # Verify submit was called
-        executor_mock.submit.assert_called_once()
-
-        # Verify callback registered
-        future_mock.add_done_callback.assert_called_once()
-
-        # Verify no warning logged
+        # Verify no warning logged (i.e. no rollback)
         job_logger.warning.assert_not_called()
 
 
@@ -430,7 +435,7 @@ class TestAsyncJobDispatch:
         coordinator = ExecutionCoordinator(
             storage=Mock(),
             lock=Mock(),
-            executor=Mock(),
+            workers=WorkerPool(max_workers=4),
             function_registry={"async_func": async_func},
             failure_handler_registry={},
             success_handler_registry={},
@@ -450,11 +455,10 @@ class TestAsyncJobDispatch:
         coordinator._job_executor._async_thread = Mock()
 
         with patch("asyncio.run_coroutine_threadsafe", return_value=mock_future) as mock_rcts:
-            coordinator._trigger_execution(claimed(job_data), Mock(), on_complete)
+            coordinator._trigger_execution(claimed(job_data), Mock(), on_complete, a_slot())
 
-        # Async path should be used, not executor.submit
+        # Async path should be used; no worker thread is spawned for it
         mock_rcts.assert_called_once()
-        coordinator.executor.submit.assert_not_called()
         mock_future.add_done_callback.assert_called_once()
 
     def test_sync_job_dispatches_to_thread_pool(self):
@@ -463,14 +467,12 @@ class TestAsyncJobDispatch:
         def sync_func():
             pass
 
-        executor_mock = Mock()
-        future_mock = Mock()
-        executor_mock.submit.return_value = future_mock
+        slot = mock_slot()
 
         coordinator = ExecutionCoordinator(
             storage=Mock(),
             lock=Mock(),
-            executor=executor_mock,
+            workers=WorkerPool(max_workers=4),
             function_registry={"sync_func": sync_func},
             failure_handler_registry={},
             success_handler_registry={},
@@ -482,10 +484,10 @@ class TestAsyncJobDispatch:
         job_data = {"job_id": "test-1", "func_name": "sync_func"}
 
         with patch("asyncio.run_coroutine_threadsafe") as mock_rcts:
-            coordinator._trigger_execution(claimed(job_data), Mock(), Mock())
+            coordinator._trigger_execution(claimed(job_data), Mock(), Mock(), slot)
 
-        executor_mock.submit.assert_called_once()
-        mock_rcts.assert_not_called()
+        slot.run.assert_called_once()  # handed to a worker thread
+        mock_rcts.assert_not_called()  # not to the event loop
 
 
 class TestEnsureAsyncLoopThreadSafety:
@@ -526,13 +528,13 @@ class TestSubmitFailureRollback:
         storage_mock = Mock()
         storage_mock.update_job.side_effect = RuntimeError("Storage down")
 
-        executor_mock = Mock()
-        executor_mock.submit.side_effect = RuntimeError("ThreadPool is shutting down")
+        failing_slot = mock_slot()
+        failing_slot.run.side_effect = RuntimeError("ThreadPool is shutting down")
 
         coordinator = ExecutionCoordinator(
             storage=storage_mock,
             lock=Mock(),
-            executor=executor_mock,
+            workers=WorkerPool(max_workers=4),
             function_registry={},
             failure_handler_registry={},
             success_handler_registry={},
@@ -545,7 +547,9 @@ class TestSubmitFailureRollback:
 
         # Original error should propagate, not the rollback error
         with pytest.raises(RuntimeError, match="ThreadPool is shutting down"):
-            coordinator._trigger_execution(claimed({"job_id": "test-1"}), job_logger, Mock())
+            coordinator._trigger_execution(
+                claimed({"job_id": "test-1"}), job_logger, Mock(), failing_slot
+            )
 
         # Rollback was attempted
         storage_mock.update_job.assert_called_once()
@@ -590,7 +594,7 @@ class TestTryClaimJobWithCas:
         defaults = {
             "storage": Mock(),
             "lock": Mock(),
-            "executor": Mock(),
+            "workers": WorkerPool(max_workers=4),
             "function_registry": {},
             "failure_handler_registry": {},
             "success_handler_registry": {},
@@ -743,7 +747,7 @@ class TestCallbackBothJobAndGlobal:
         coordinator = ExecutionCoordinator(
             storage=Mock(),
             lock=Mock(),
-            executor=Mock(),
+            workers=WorkerPool(max_workers=4),
             function_registry={},
             failure_handler_registry={},
             success_handler_registry={"test-1": job_callback},
@@ -784,7 +788,7 @@ class TestCallbackBothJobAndGlobal:
         coordinator = ExecutionCoordinator(
             storage=Mock(),
             lock=Mock(),
-            executor=Mock(),
+            workers=WorkerPool(max_workers=4),
             function_registry={},
             failure_handler_registry={"test-1": job_callback},
             success_handler_registry={},
@@ -824,7 +828,7 @@ class TestCallbackBothJobAndGlobal:
         coordinator = ExecutionCoordinator(
             storage=Mock(),
             lock=Mock(),
-            executor=Mock(),
+            workers=WorkerPool(max_workers=4),
             function_registry={},
             failure_handler_registry={},
             success_handler_registry={"test-1": callback},
@@ -866,7 +870,7 @@ class TestCallbackBothJobAndGlobal:
         coordinator = ExecutionCoordinator(
             storage=Mock(),
             lock=Mock(),
-            executor=Mock(),
+            workers=WorkerPool(max_workers=4),
             function_registry={"test_func": lambda: None},
             failure_handler_registry={"test-1": on_fail},
             success_handler_registry={},
@@ -905,7 +909,7 @@ class TestRetryExponentialBackoff:
         return ExecutionCoordinator(
             storage=Mock(),
             lock=Mock(),
-            executor=Mock(),
+            workers=WorkerPool(max_workers=4),
             function_registry={},
             failure_handler_registry={},
             success_handler_registry={},

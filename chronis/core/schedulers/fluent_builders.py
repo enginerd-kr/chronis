@@ -225,7 +225,13 @@ class FluentJobBuilder:
             timezone: Timezone for scheduling
             retry: Maximum retry attempts
             retry_delay: Delay between retries in seconds
-            timeout: Execution timeout in seconds
+            timeout: Execution timeout in seconds. What a timeout *does* depends on the
+                function: an async job is genuinely cancelled, while a sync job cannot be
+                — Python has no safe way to stop a thread — so it is marked failed and its
+                thread is left running. Either way the job raises JobTimeoutError and takes
+                the normal retry / on_failure path. Abandoned threads are counted by
+                scheduler.get_worker_status()['abandoned_threads']; a number that keeps
+                climbing means jobs are hanging well past their timeout.
             priority: Job priority (0-10, higher = more urgent)
             metadata: Custom metadata dict
             on_success: Success callback

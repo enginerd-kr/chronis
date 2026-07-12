@@ -33,29 +33,33 @@ to quietly cause duplicate execution.
 This makes `updated_at` core's field. Adapters must store it verbatim and never stamp their
 own clock on it — see `chronis.testing`, which checks this.
 
+## How execution capacity is counted
+
+**`max_workers` caps jobs, not threads** — sync and async alike. Capacity is counted in
+*permits* (`WorkerPool`), and a job takes one whether it runs on a worker thread or on the
+event loop. A job with no permit available is simply not claimed; it stays SCHEDULED for the
+next poll, or for a node with room.
+
+The reason capacity is not just "a thread in a pool" is the timeout. A sync job that times
+out cannot be killed — Python has no safe way to stop a thread — so it is abandoned. Held on
+a `ThreadPoolExecutor`, that abandoned thread would occupy a worker forever and the pool has
+no way to replace it: `max_workers` hung jobs and the node silently stops executing anything
+at all. Separating the permit from the thread means the *capacity* comes back immediately
+even though the thread does not.
+
+What that costs, honestly: the OS thread is still leaked. It is counted
+(`scheduler.get_worker_status()["abandoned_threads"]`) and logged, so it shows up as a
+number that climbs rather than as a scheduler that mysteriously stalls — but a job that
+hangs forever still holds a thread forever. The fix for that lives in the job, not here.
+
+Timeouts therefore mean different things by function colour, and this is documented on
+`timeout` / `timeout_seconds`: an async job is genuinely cancelled (`asyncio.wait_for`), a
+sync job is marked failed and abandoned. Both raise `JobTimeoutError` and take the same
+retry / `on_failure` path.
+
 ---
 
 ## Known weaknesses (not yet addressed)
-
-### The concurrency model is four models
-
-There are, concurrently: a daemon thread per periodic task (`_PeriodicRunner`), a
-`ThreadPoolExecutor` for sync jobs, a dedicated event-loop thread for async jobs, a
-`threading.Timer` per timed sync job, and the event loop's own default executor for
-post-execution storage writes. Consequences we know about and have not fixed:
-
-- **A timed-out sync job leaks a worker.** Python cannot safely kill a thread, so a timeout
-  marks the job failed and abandons the thread — which keeps occupying a pool slot until it
-  returns, possibly never. (We do release its *queue* slot immediately, so the job is not
-  also blocked from being re-enqueued. The pool slot is still gone.) Enough hung jobs will
-  starve the pool.
-- **`max_workers` does not bound async jobs.** They run on the event loop, not the pool. For
-  an async-heavy workload the only bound is `max_queue_size`.
-- **Timeout semantics differ by function colour.** An async job's timeout is a real
-  cancellation (`asyncio.wait_for`). A sync job's is mark-and-abandon.
-
-An asyncio-native core would collapse most of this. That is a large change and it is not
-scheduled.
 
 ### Misfire policy lives in three places
 
