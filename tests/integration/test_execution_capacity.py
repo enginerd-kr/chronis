@@ -147,3 +147,46 @@ class TestMaxWorkersBoundsAsyncJobs:
 
         hang.set()
         scheduler.stop()
+
+
+@pytest.mark.integration
+class TestUnstartableJobKeepsItsFiring:
+    """A job that cannot be started must not lose the run it was claimed for.
+
+    The claim has already moved next_run_time on to the next occurrence. Rolling back only
+    the status leaves the job SCHEDULED with a future run time — invisible to the poller and
+    to misfire detection — so the firing is silently dropped. Under thread exhaustion that
+    happens to every job that fails to start.
+    """
+
+    def test_rollback_restores_the_scheduled_time(self):
+        from unittest.mock import patch
+
+        storage = InMemoryStorage()
+        scheduler = PollingScheduler(
+            storage_adapter=storage, polling_interval_seconds=1, max_workers=4
+        )
+        ran = []
+        scheduler.register_job_function("f", lambda **kwargs: ran.append(1))
+
+        scheduler.create_interval_job(func="f", job_id="J", seconds=300)
+        _due_now(scheduler, "J")
+        was_due_at = storage.get_job("J")["next_run_time"]
+
+        with patch.object(
+            threading.Thread, "start", side_effect=RuntimeError("can't start new thread")
+        ):
+            scheduler._execute_queued_jobs()
+
+        job = storage.get_job("J")
+        assert job["status"] == JobStatus.SCHEDULED.value
+        assert job["next_run_time"] == was_due_at  # still due; the run was not dropped
+
+        # once threads are available again, the job runs — it did not skip to +300s
+        scheduler._job_queue.add_job("J")
+        scheduler._execute_queued_jobs()
+        time.sleep(0.5)
+
+        assert ran == [1]
+
+        scheduler.stop()

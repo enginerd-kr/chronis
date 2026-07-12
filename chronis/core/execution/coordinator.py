@@ -355,14 +355,32 @@ class ExecutionCoordinator:
                 error=str(submit_error),
                 error_type=type(submit_error).__name__,
             )
-            try:
-                self._update_job_status(job_id, JobStatus.SCHEDULED)
-            except Exception as rollback_error:
-                job_logger.error(
-                    "Failed to rollback job status after submit failure",
-                    error=str(rollback_error),
-                )
+            self._rollback_unstarted_claim(claimed, job_logger)
             raise submit_error
+
+    def _rollback_unstarted_claim(self, claimed: ClaimedJob, job_logger: ContextLogger) -> None:
+        """Undo a claim for a job that never actually started.
+
+        The claim already moved next_run_time on to the *next* occurrence, so restoring only
+        the status would quietly drop the run we were about to perform: the job sits in
+        SCHEDULED with a future run time, invisible to both the poller and misfire detection,
+        and simply misses this firing. Put the scheduled time back so the job is still due
+        and the next poll picks it up.
+        """
+        updates: JobUpdateData = {
+            "status": JobStatus.SCHEDULED.value,
+            "updated_at": canonical_utc_now(),
+        }
+        if claimed.original_scheduled_time:
+            updates["next_run_time"] = claimed.original_scheduled_time
+
+        try:
+            self.storage.update_job(claimed.job_id, updates)
+        except Exception as rollback_error:
+            job_logger.error(
+                "Failed to rollback job after it could not be started",
+                error=str(rollback_error),
+            )
 
     def _execute_in_background(
         self,

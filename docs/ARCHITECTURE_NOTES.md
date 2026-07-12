@@ -52,6 +52,25 @@ What that costs, honestly: the OS thread is still leaked. It is counted
 number that climbs rather than as a scheduler that mysteriously stalls — but a job that
 hangs forever still holds a thread forever. The fix for that lives in the job, not here.
 
+### What abandoned threads actually cost
+
+It depends entirely on what the job is stuck on, and the two cases are not close (measured
+on CPython 3.12, macOS):
+
+| Abandoned threads | Cost |
+|---|---|
+| Blocked on I/O, a lock, a DB call, `sleep` — the usual case | **~37 KB RSS each**, and no CPU: a blocked thread releases the GIL. 200 of them slowed a Python workload by 1.25x, i.e. noise. A thousand of them is ~37 MB. |
+| Spinning in Python (a runaway loop) | **Ruinous.** They hold the GIL. *Twenty* of them slowed the same workload by **17.6x** — the whole scheduler crawls. No counter can save you from this; it only tells you where to look. |
+
+The terminal state is the OS thread limit (`ulimit -u`; 4000+ on a typical dev machine).
+Reaching it does not crash anything: thread creation fails, the job is rolled back to
+SCHEDULED with its scheduled time intact, its permit is returned, and the scheduler picks it
+up again once threads are free. It simply cannot start new work in the meantime.
+
+So: leaking blocked threads is survivable and visible long before it is fatal. Leaking
+spinning threads is not survivable, and the counter is the fastest way to find out which
+job is doing it.
+
 Timeouts therefore mean different things by function colour, and this is documented on
 `timeout` / `timeout_seconds`: an async job is genuinely cancelled (`asyncio.wait_for`), a
 sync job is marked failed and abandoned. Both raise `JobTimeoutError` and take the same
