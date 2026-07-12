@@ -14,10 +14,11 @@ from chronis.core.common.exceptions import (
 from chronis.core.execution.callbacks import OnFailureCallback, OnSuccessCallback
 from chronis.core.execution.coordinator import ExecutionCoordinator
 from chronis.core.jobs.definition import JobDefinition, JobInfo
+from chronis.core.schedulers.next_run_calculator import NextRunTimeCalculator
 from chronis.core.state import JobStatus
 from chronis.core.state.enums import TriggerType
 from chronis.utils.logging import ContextLogger, _default_logger
-from chronis.utils.time import canonical_utc_now
+from chronis.utils.time import canonical_utc, canonical_utc_now
 
 
 class BaseScheduler(ABC):
@@ -33,7 +34,6 @@ class BaseScheduler(ABC):
     Subclasses must implement:
     - start(): Start the scheduler
     - stop(): Stop the scheduler
-    - _schedule_jobs(): Schedule jobs using specific strategy
     """
 
     DEFAULT_MAX_WORKERS = 20
@@ -154,6 +154,12 @@ class BaseScheduler(ABC):
         """
         Create new job.
 
+        ⚠️  Per-job callbacks (``on_success`` / ``on_failure``) are held in this process's
+        memory, keyed by job_id. If another process ends up running the job — the normal
+        arrangement when an API pod creates jobs and worker pods execute them — the
+        callbacks registered here will not fire there. Use the scheduler-wide ``on_success``
+        / ``on_failure`` handlers on the executing process for that.
+
         Args:
             job: Job definition
 
@@ -162,6 +168,7 @@ class BaseScheduler(ABC):
 
         Raises:
             JobAlreadyExistsError: Job already exists
+            ValueError: The trigger yields no future run time (e.g. a past one-time date)
         """
         if job.on_failure:
             with self._registry_lock:
@@ -334,6 +341,13 @@ class BaseScheduler(ABC):
         """
         Resume a paused job.
 
+        A job with no next_run_time cannot simply be flipped to SCHEDULED: the poller
+        selects on next_run_time, so the job would sit in SCHEDULED and never run. Its run
+        time is recomputed from the trigger instead.
+
+        A *stale* next_run_time is left alone on purpose — deciding what to do about a run
+        time that has passed is the misfire policy's job (if_missed), not resume's.
+
         Args:
             job_id: Job ID to resume
 
@@ -342,13 +356,39 @@ class BaseScheduler(ABC):
 
         Raises:
             JobNotFoundError: Job not found
-            InvalidJobStateError: Job not paused
+            InvalidJobStateError: Job not paused, or it has no future run time to resume to
         """
+        job = self.get_job(job_id)
+        if job and job.status == JobStatus.PAUSED and job.next_run_time is None:
+            self._restore_next_run_time(job)
+
         return self._transition_job_state(
             job_id,
             allowed=(JobStatus.PAUSED,),
             new_status=JobStatus.SCHEDULED,
             action="resumed",
+        )
+
+    def _restore_next_run_time(self, job: JobInfo) -> None:
+        """Recompute a run time for a job that has none, before it is resumed."""
+        utc_time, local_time = NextRunTimeCalculator.calculate_with_local_time(
+            job.trigger_type, job.trigger_args, job.timezone
+        )
+
+        if utc_time is None:
+            raise InvalidJobStateError(
+                f"Cannot resume job '{job.job_id}': it has no run time, and its "
+                f"{job.trigger_type} trigger yields no future one. A one-time job whose "
+                "moment has passed cannot be resumed — create a new job instead."
+            )
+
+        self.storage.update_job(
+            job.job_id,
+            {
+                "next_run_time": canonical_utc(utc_time),
+                "next_run_time_local": local_time.isoformat() if local_time else None,
+                "updated_at": canonical_utc_now(),
+            },
         )
 
     def _transition_job_state(

@@ -231,14 +231,16 @@ class PollingScheduler(BaseScheduler):
         """
         Stop scheduler gracefully.
 
-        Waits for all running jobs to complete before shutting down.
-        Both sync and async jobs run in ThreadPoolExecutor, so shutdown
-        blocks until all workers finish.
+        Waits for in-flight jobs to finish: sync jobs on the worker thread pool, async
+        jobs on their own event loop (drained with a 60s ceiling).
 
         Returns:
             Dictionary with shutdown status:
-            - sync_jobs_completed: Always True (ThreadPool waits for completion)
-            - async_jobs_completed: Always True (async jobs run in ThreadPool via asyncio.run)
+            - sync_jobs_completed: Whether the worker pool drained. A job abandoned by a
+              timeout may still be running — its thread cannot be killed — so this reports
+              that the pool shut down, not that every thread is gone.
+            - async_jobs_completed: Whether every in-flight async job finished. False if the
+              60s drain timed out and jobs were abandoned.
             - was_running: Whether scheduler was running before stop
 
         Example:
@@ -253,7 +255,7 @@ class PollingScheduler(BaseScheduler):
             }
 
         self._runner.shutdown(wait=True)
-        self._execution_coordinator.shutdown_async(wait=True)
+        async_drained = self._execution_coordinator.shutdown_async(wait=True)
         self._executor.shutdown(wait=True, cancel_futures=False)
         self._executor_shutdown = True
 
@@ -261,7 +263,7 @@ class PollingScheduler(BaseScheduler):
 
         return {
             "sync_jobs_completed": True,
-            "async_jobs_completed": True,
+            "async_jobs_completed": async_drained,
             "was_running": True,
         }
 

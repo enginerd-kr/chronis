@@ -98,16 +98,22 @@ class JobExecutor:
                     self._async_thread.start()
         return self._async_loop
 
-    def shutdown_async(self, wait: bool = True) -> None:
+    def shutdown_async(self, wait: bool = True) -> bool:
         """
         Shut down the shared async event loop.
 
         Args:
             wait: If True, wait for running async jobs to complete.
+
+        Returns:
+            True if every in-flight async job finished (or there were none). False if the
+            drain timed out or errored and jobs were abandoned — the caller should not
+            claim a clean shutdown.
         """
         if self._async_loop is None or self._async_loop.is_closed():
-            return
+            return True
 
+        drained = True
         if wait:
 
             async def _drain() -> None:
@@ -124,6 +130,7 @@ class JobExecutor:
                 future.result(timeout=60)
             except Exception as e:
                 self.logger.warning("Async drain failed during shutdown", error=str(e))
+                drained = False
 
         self._async_loop.call_soon_threadsafe(self._async_loop.stop)
         if self._async_thread:
@@ -131,3 +138,5 @@ class JobExecutor:
         self._async_loop.close()
         self._async_loop = None
         self._async_thread = None
+
+        return drained

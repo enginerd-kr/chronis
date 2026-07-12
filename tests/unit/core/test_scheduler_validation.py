@@ -5,6 +5,7 @@ import pytest
 from chronis.adapters.lock.memory import InMemoryLock
 from chronis.adapters.storage.memory import InMemoryStorage
 from chronis.core.schedulers.polling_scheduler import PollingScheduler
+from chronis.core.state import JobStatus
 from chronis.utils.time import utc_now
 
 
@@ -323,3 +324,57 @@ class TestTimedOutJobReleasesItsQueueSlot:
 
         release.set()  # let the abandoned thread finish so the pool can shut down
         scheduler.stop()
+
+
+class TestNoSilentlyDeadJobs:
+    """A job that can never run must fail loudly at creation, not sit there forever."""
+
+    def _scheduler(self):
+        scheduler = PollingScheduler(storage_adapter=InMemoryStorage(), polling_interval_seconds=1)
+        scheduler.register_job_function("f", lambda **kwargs: None)
+        return scheduler
+
+    def test_past_run_date_is_rejected(self):
+        """과거 run_date → 생성 시 ValueError (기존: PENDING으로 조용히 생성되어 영원히 미실행)."""
+        scheduler = self._scheduler()
+
+        with pytest.raises(ValueError, match="no future run time"):
+            scheduler.create_date_job(func="f", run_date="2020-01-01T00:00:00+00:00")
+
+    def test_future_run_date_is_accepted(self):
+        scheduler = self._scheduler()
+
+        job = scheduler.create_date_job(func="f", run_date="2040-01-01T00:00:00+00:00")
+
+        assert job.status == JobStatus.SCHEDULED
+        assert job.next_run_time is not None
+
+    def test_resume_restores_a_missing_next_run_time(self):
+        """next_run_time이 없는 job을 resume → 재계산.
+
+        그냥 SCHEDULED로 바꾸면 폴러의 시간 필터에 영원히 걸리지 않는 유령 job이 된다.
+        """
+        scheduler = self._scheduler()
+        job = scheduler.create_interval_job(func="f", job_id="ghost", seconds=60)
+
+        scheduler.pause_job("ghost")
+        scheduler.storage.update_job("ghost", {"next_run_time": None})
+
+        scheduler.resume_job("ghost")
+
+        resumed = scheduler.get_job("ghost")
+        assert resumed.status == JobStatus.SCHEDULED
+        assert resumed.next_run_time is not None  # not a ghost
+
+    def test_resume_leaves_a_stale_next_run_time_alone(self):
+        """지연된 next_run_time은 그대로 둔다 — 처리 여부는 misfire 정책의 몫."""
+        scheduler = self._scheduler()
+        job = scheduler.create_interval_job(func="f", job_id="late", seconds=60)
+
+        stale = "2020-01-01T00:00:00.000000+00:00"
+        scheduler.pause_job("late")
+        scheduler.storage.update_job("late", {"next_run_time": stale})
+
+        scheduler.resume_job("late")
+
+        assert scheduler.storage.get_job("late")["next_run_time"] == stale

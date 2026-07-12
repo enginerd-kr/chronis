@@ -23,7 +23,10 @@ class MisfirePolicy(str, Enum):
     Policies:
     - SKIP: Skip missed executions, move to next scheduled time
     - RUN_ONCE: Execute once immediately, then resume schedule
-    - RUN_ALL: Execute all missed runs (up to limit)
+    - RUN_ALL: Work through every missed run, one per polling cycle, until the schedule
+      catches up with the present. There is no cap: a job that was down for a week at a
+      1-second interval has ~600k runs to grind through. Prefer RUN_ONCE unless every
+      missed occurrence genuinely must execute.
 
     Default policies by trigger type:
     - DATE: RUN_ONCE (one-time jobs should run if missed)

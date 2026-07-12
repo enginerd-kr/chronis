@@ -281,10 +281,10 @@ class TestCanExecute:
         )
         assert info.can_execute() is False
 
-    def test_scheduled_no_next_run_time_can_execute(self):
-        """SCHEDULED + next_run_time None → can_execute() True."""
+    def test_scheduled_without_next_run_time_cannot_execute(self):
+        """SCHEDULED + next_run_time None → 폴러의 시간 필터에 걸리지 않으므로 실행 불가."""
         info = self._make_job_info(status=JobStatus.SCHEDULED)
-        assert info.can_execute() is True
+        assert info.can_execute() is False
 
 
 class TestFromDict:

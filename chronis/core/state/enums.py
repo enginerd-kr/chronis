@@ -24,5 +24,11 @@ class JobStatus(str, Enum):
         return self.value
 
     def can_execute(self) -> bool:
-        """Check if job can be executed in this status."""
-        return self not in (JobStatus.RUNNING, JobStatus.PAUSED)
+        """Whether the scheduler will pick a job up in this status.
+
+        Only SCHEDULED. The poller selects on status="scheduled" and nothing else, so a
+        predicate that answered True for PENDING or FAILED would be describing a scheduler
+        that doesn't exist: FAILED is terminal (a failed job is only revived by a retry,
+        which puts it back to SCHEDULED), and PENDING jobs are never polled.
+        """
+        return self is JobStatus.SCHEDULED

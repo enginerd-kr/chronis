@@ -100,20 +100,30 @@ class JobDefinition(BaseModel):
         return f"{self.func.__module__}.{self.func.__name__}"
 
     def to_dict(self) -> dict[str, Any]:
-        """Convert to dictionary for storage."""
+        """Convert to dictionary for storage.
+
+        Raises:
+            ValueError: If the trigger yields no future run time (e.g. a one-time job whose
+                date has already passed). Such a job could only be stored with
+                next_run_time=None, which the poller filters on — it would sit there
+                forever, having never run and never reported an error.
+        """
         if self.next_run_time is None:
             next_run_time_utc = self._calculate_initial_next_run_time()
         else:
             next_run_time_utc = self.next_run_time
 
-        next_run_time_local = None
-        if next_run_time_utc:
-            tz = get_timezone(self.timezone)
-            next_run_time_local = next_run_time_utc.astimezone(tz)
+        if next_run_time_utc is None:
+            raise ValueError(
+                f"Job '{self.job_id}' has no future run time: its {self.trigger_type.value} "
+                f"trigger ({self.trigger_args}) resolves to a moment that has already passed. "
+                "Schedule it in the future, or use an interval/cron trigger if it should recur."
+            )
+
+        tz = get_timezone(self.timezone)
+        next_run_time_local = next_run_time_utc.astimezone(tz)
 
         func_name = self.func_name
-
-        initial_status = JobStatus.SCHEDULED if next_run_time_utc else self.status
 
         return {
             "job_id": self.job_id,
@@ -124,11 +134,9 @@ class JobDefinition(BaseModel):
             "func_name": func_name,
             "args": self.args,
             "kwargs": self.kwargs,
-            "status": initial_status.value,
-            "next_run_time": (canonical_utc(next_run_time_utc) if next_run_time_utc else None),
-            "next_run_time_local": (
-                next_run_time_local.isoformat() if next_run_time_local else None
-            ),
+            "status": JobStatus.SCHEDULED.value,
+            "next_run_time": canonical_utc(next_run_time_utc),
+            "next_run_time_local": next_run_time_local.isoformat(),
             "metadata": self.metadata,
             "max_retries": self.max_retries,
             "retry_delay_seconds": self.retry_delay_seconds,
@@ -220,48 +228,33 @@ class JobInfo:
 
     def can_execute(self, current_time: datetime | None = None) -> bool:
         """
-        Check if a job can be executed.
+        Whether the scheduler would pick this job up now.
 
-        A job can be executed if:
-        1. Its state allows execution (via State pattern)
-        2. Its next_run_time has passed (if applicable)
+        Mirrors exactly what the poller selects: status SCHEDULED, with a next_run_time
+        that has arrived. (These two predicates used to disagree with each other and with
+        the poller — can_execute called a FAILED job executable, is_ready_for_execution
+        called a PENDING one ready, and the poller ran neither.)
 
         Args:
             current_time: Time to check against (defaults to now)
 
         Returns:
-            True if job can be executed, False otherwise
+            True if the job is due and in an executable state
         """
         if not self.status.can_execute():
-            return False
-
-        if self.next_run_time:
-            if current_time is None:
-                current_time = utc_now()
-            return self.next_run_time <= current_time
-
-        return True
-
-    def is_ready_for_execution(self, current_time: datetime | None = None) -> bool:
-        """
-        Check if a job is ready for execution at a specific time.
-
-        Args:
-            current_time: Time to check against (defaults to now)
-
-        Returns:
-            True if job is ready, False otherwise
-        """
-        if current_time is None:
-            current_time = utc_now()
-
-        if self.status not in (JobStatus.SCHEDULED, JobStatus.PENDING):
             return False
 
         if not self.next_run_time:
             return False
 
+        if current_time is None:
+            current_time = utc_now()
+
         return self.next_run_time <= current_time
+
+    def is_ready_for_execution(self, current_time: datetime | None = None) -> bool:
+        """Alias of :meth:`can_execute` — the scheduler has one notion of "runnable"."""
+        return self.can_execute(current_time)
 
     @staticmethod
     def determine_next_status_after_execution(

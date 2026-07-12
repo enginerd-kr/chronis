@@ -364,9 +364,13 @@ class ExecutionCoordinator:
         except Exception as e:
             await loop.run_in_executor(None, self._handle_job_failure, claimed, e, job_logger)
 
-    def shutdown_async(self, wait: bool = True) -> None:
-        """Shut down the shared async event loop."""
-        self._job_executor.shutdown_async(wait)
+    def shutdown_async(self, wait: bool = True) -> bool:
+        """Shut down the shared async event loop.
+
+        Returns:
+            True if all in-flight async jobs finished; False if the drain timed out.
+        """
+        return self._job_executor.shutdown_async(wait)
 
     def _handle_job_success(self, claimed: ClaimedJob, job_logger: ContextLogger) -> None:
         """Handle successful job execution (shared by sync and async paths)."""

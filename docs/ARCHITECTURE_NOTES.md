@@ -1,0 +1,102 @@
+# Architecture notes
+
+Design decisions worth knowing, and the known weaknesses we have chosen not to fix yet.
+This is a working document, not marketing — if something here is wrong, fix the code or
+fix the note.
+
+## How exclusive execution actually works
+
+**The storage compare-and-swap is the safety mechanism. The lock is not.**
+
+A worker claims a job by atomically swapping it SCHEDULED → RUNNING
+(`JobStorageAdapter.compare_and_swap_job`), pinning both the status and the `next_run_time`
+it saw. Exactly one worker can win that swap, so a job cannot execute twice — even with no
+lock adapter configured at all. `lock_adapter` is optional and does one thing: it stops
+every worker in the fleet from racing for the same row and losing. Core holds it across the
+claim only — milliseconds — and never for the job's execution.
+
+This is why `extend()` and `reset()` on `LockAdapter` are optional: core never calls them.
+
+## How a crashed worker's jobs come back
+
+A job stuck in RUNNING because its process died must eventually be handed to someone else.
+Core distinguishes "dead" from "slow" with a **liveness lease**: while a job runs, its owner
+refreshes `updated_at` every `liveness_lease_seconds / 3`. Recovery reclaims RUNNING jobs
+whose `updated_at` is older than `2 x liveness_lease_seconds`, pinning the value it observed
+in the CAS so a heartbeat landing mid-recovery makes the swap fail.
+
+So a job may run for as long as it likes — an hour, a day — and never be reclaimed, as long
+as its process is alive to heartbeat. `lock_ttl_seconds` has nothing to do with this; it
+used to, which is why lowering it (reasonable, given the lock is held for milliseconds) used
+to quietly cause duplicate execution.
+
+This makes `updated_at` core's field. Adapters must store it verbatim and never stamp their
+own clock on it — see `chronis.testing`, which checks this.
+
+---
+
+## Known weaknesses (not yet addressed)
+
+### The concurrency model is four models
+
+There are, concurrently: a daemon thread per periodic task (`_PeriodicRunner`), a
+`ThreadPoolExecutor` for sync jobs, a dedicated event-loop thread for async jobs, a
+`threading.Timer` per timed sync job, and the event loop's own default executor for
+post-execution storage writes. Consequences we know about and have not fixed:
+
+- **A timed-out sync job leaks a worker.** Python cannot safely kill a thread, so a timeout
+  marks the job failed and abandons the thread — which keeps occupying a pool slot until it
+  returns, possibly never. (We do release its *queue* slot immediately, so the job is not
+  also blocked from being re-enqueued. The pool slot is still gone.) Enough hung jobs will
+  starve the pool.
+- **`max_workers` does not bound async jobs.** They run on the event loop, not the pool. For
+  an async-heavy workload the only bound is `max_queue_size`.
+- **Timeout semantics differ by function colour.** An async job's timeout is a real
+  cancellation (`asyncio.wait_for`). A sync job's is mark-and-abandon.
+
+An asyncio-native core would collapse most of this. That is a large change and it is not
+scheduled.
+
+### Misfire policy lives in three places
+
+Classification is in `core/misfire.py`, the SKIP branch in `PollingScheduler._get_ready_jobs`
+/ `_skip_misfired_job`, and the RUN_ALL vs RUN_ONCE divergence inside
+`ExecutionCoordinator._try_claim_job_with_cas`. Adding a policy means touching all three.
+
+Relatedly, **RUN_ALL has no cap**: it catches up one missed run per polling cycle, so a job
+that was down for a week at a 1-second interval has ~600k runs to grind through. The
+docstring used to promise a limit that did not exist; it now describes reality, but the
+absence of a limit is still a sharp edge.
+
+A single policy object returning an explicit action (`Skip | RunOnce | CatchUp`), consumed
+by both the poller and the coordinator, would fix the smearing and give `max_catch_up`
+somewhere to live.
+
+### There is no producer-only client
+
+Creating jobs in one process and running them in another is a supported deployment (an API
+pod and a worker pod). But an API pod that only ever calls `create_*_job` still has to
+construct a full `PollingScheduler`, which builds a thread pool and an execution coordinator
+it will never start. `BaseScheduler` is simultaneously a CRUD facade, the owner of the
+execution stack, and the owner of the callback registries.
+
+A lightweight `JobClient` (CRUD + registries, no execution stack) that `PollingScheduler`
+composes would fix that, and would also give per-job callbacks an honest home — today they
+live in a process-local dict, so **a callback registered on the pod that created a job does
+not fire on the pod that runs it.** That surprise is currently only documented, not solved.
+Persisting callbacks by import path (the way `func_name` already works) is the durable fix.
+
+### Trigger types are closed
+
+Adding a trigger means editing the `TriggerType` enum, the `_TRIGGERS` registry, the
+`Literal` in `type_defs`, and the DATE special-cases scattered across `definition.py`,
+`coordinator.py` and `polling_scheduler.py`. Either that closedness should be stated as a
+deliberate choice, or triggers should get a registration hook plus per-trigger behaviour
+(`is_recurring`, `next_after`) that absorbs the DATE branching.
+
+### Ports live under `chronis.adapters`
+
+`chronis/adapters/base.py` defines the ports that core depends on, so core imports "adapters"
+— a naming inversion, though not a real dependency cycle (the module depends on nothing but
+`type_defs`). Moving it to `chronis/core/ports.py` with a re-export shim is cheap; it is just
+not worth churning every adapter author's import line on its own.
