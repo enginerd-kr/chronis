@@ -76,6 +76,40 @@ Timeouts therefore mean different things by function colour, and this is documen
 sync job is marked failed and abandoned. Both raise `JobTimeoutError` and take the same
 retry / `on_failure` path.
 
+### Beyond threads: execution models considered
+
+The thread model's residual problems are really two independent axes, and the candidate
+models each fix a different one:
+
+- **Axis A — scheduler machinery.** Three daemon loops plus a `threading.Timer` per timed
+  job is inelegant. An asyncio-native core would collapse all of it into one event loop and
+  make async cancellation first-class. But it does nothing for axis B — sync jobs still have
+  to run *somewhere* killable — so it is a large rewrite with no safety payoff. Long-term
+  track, not scheduled.
+
+- **Axis B — job isolation.** Only a process can make `timeout` a real guarantee. Measured
+  (CPython 3.12, macOS): `terminate()` kills a sleep-hung child in ~20 ms and a
+  **CPU-spinning one in ~1 ms** — the exact case that poisons the GIL in the thread model
+  (17.6x slowdown from twenty spinners). Dispatch costs 1.5 ms/job (fork) to 25 ms/job
+  (spawn) versus 0.03 ms for a thread — acceptable at Chronis's polling cadence. The real
+  constraint is function resolution: a child process has no registry, so names registered
+  against lambdas/closures cannot be resolved there; a worker-initializer hook is needed.
+  Notably, job `args`/`kwargs` already round-trip through storage as JSON, so the data side
+  of the serialization constraint is already met by contract.
+
+  Subinterpreters (PEP 734) and free-threaded 3.13t would fix the GIL-poisoning but still
+  cannot kill a hung job, and their ecosystems are young — not candidates yet.
+
+The path we would take, when this is picked up: **per-job opt-in process isolation** on top
+of the permit model — `config(isolation="process")`. `WorkerPool` already decoupled capacity
+from threads, so a `ProcessSlot` beside the thread slot is an extension, not a rewrite.
+Threads stay the default (cheap, API unchanged); jobs whose timeout must be a hard guarantee
+opt into a process where timeout means SIGKILL — no zombie, no GIL poisoning. Celery's
+pluggable pools reached the same conclusion.
+
+Deployment-level backstop regardless of model: alert on `abandoned_threads` (or wire it into
+a liveness probe) so a node accumulating zombies gets recycled instead of limping.
+
 ---
 
 ## Known weaknesses (not yet addressed)
