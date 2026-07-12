@@ -13,6 +13,7 @@ from chronis.core.common.exceptions import (
 )
 from chronis.core.execution.callbacks import OnFailureCallback, OnSuccessCallback
 from chronis.core.execution.coordinator import ExecutionCoordinator
+from chronis.core.execution.worker_pool import WorkerPool
 from chronis.core.jobs.definition import JobDefinition, JobInfo
 from chronis.core.schedulers.next_run_calculator import NextRunTimeCalculator
 from chronis.core.state import JobStatus
@@ -87,23 +88,19 @@ class BaseScheduler(ABC):
         self._init_execution_coordinator()
 
     def _init_execution_coordinator(self) -> None:
-        """Build a fresh thread pool and coordinator.
+        """Build a fresh worker pool and coordinator.
 
-        Called again on restart: a ThreadPoolExecutor cannot be reused after shutdown, so
+        Called again on restart: a pool that has been shut down stops accepting work, so
         start() must rebuild it. The registries are shared by reference, so registered
         functions and handlers survive.
         """
-        from concurrent.futures import ThreadPoolExecutor
-
-        self._executor = ThreadPoolExecutor(
-            max_workers=self.max_workers, thread_name_prefix="chronis-worker-"
-        )
+        self._workers = WorkerPool(max_workers=self.max_workers, logger=self.logger)
         self._executor_shutdown = False
 
         self._execution_coordinator = ExecutionCoordinator(
             storage=self.storage,
             lock=self.lock,
-            executor=self._executor,
+            workers=self._workers,
             function_registry=self._job_registry,
             failure_handler_registry=self._failure_handler_registry,
             success_handler_registry=self._success_handler_registry,

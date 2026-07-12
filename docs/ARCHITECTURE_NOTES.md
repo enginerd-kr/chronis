@@ -33,29 +33,86 @@ to quietly cause duplicate execution.
 This makes `updated_at` core's field. Adapters must store it verbatim and never stamp their
 own clock on it — see `chronis.testing`, which checks this.
 
+## How execution capacity is counted
+
+**`max_workers` caps jobs, not threads** — sync and async alike. Capacity is counted in
+*permits* (`WorkerPool`), and a job takes one whether it runs on a worker thread or on the
+event loop. A job with no permit available is simply not claimed; it stays SCHEDULED for the
+next poll, or for a node with room.
+
+The reason capacity is not just "a thread in a pool" is the timeout. A sync job that times
+out cannot be killed — Python has no safe way to stop a thread — so it is abandoned. Held on
+a `ThreadPoolExecutor`, that abandoned thread would occupy a worker forever and the pool has
+no way to replace it: `max_workers` hung jobs and the node silently stops executing anything
+at all. Separating the permit from the thread means the *capacity* comes back immediately
+even though the thread does not.
+
+What that costs, honestly: the OS thread is still leaked. It is counted
+(`scheduler.get_worker_status()["abandoned_threads"]`) and logged, so it shows up as a
+number that climbs rather than as a scheduler that mysteriously stalls — but a job that
+hangs forever still holds a thread forever. The fix for that lives in the job, not here.
+
+### What abandoned threads actually cost
+
+It depends entirely on what the job is stuck on, and the two cases are not close (measured
+on CPython 3.12, macOS):
+
+| Abandoned threads | Cost |
+|---|---|
+| Blocked on I/O, a lock, a DB call, `sleep` — the usual case | **~37 KB RSS each**, and no CPU: a blocked thread releases the GIL. 200 of them slowed a Python workload by 1.25x, i.e. noise. A thousand of them is ~37 MB. |
+| Spinning in Python (a runaway loop) | **Ruinous.** They hold the GIL. *Twenty* of them slowed the same workload by **17.6x** — the whole scheduler crawls. No counter can save you from this; it only tells you where to look. |
+
+The terminal state is the OS thread limit (`ulimit -u`; 4000+ on a typical dev machine).
+Reaching it does not crash anything: thread creation fails, the job is rolled back to
+SCHEDULED with its scheduled time intact, its permit is returned, and the scheduler picks it
+up again once threads are free. It simply cannot start new work in the meantime.
+
+So: leaking blocked threads is survivable and visible long before it is fatal. Leaking
+spinning threads is not survivable, and the counter is the fastest way to find out which
+job is doing it.
+
+Timeouts therefore mean different things by function colour, and this is documented on
+`timeout` / `timeout_seconds`: an async job is genuinely cancelled (`asyncio.wait_for`), a
+sync job is marked failed and abandoned. Both raise `JobTimeoutError` and take the same
+retry / `on_failure` path.
+
+### Beyond threads: execution models considered
+
+The thread model's residual problems are really two independent axes, and the candidate
+models each fix a different one:
+
+- **Axis A — scheduler machinery.** Three daemon loops plus a `threading.Timer` per timed
+  job is inelegant. An asyncio-native core would collapse all of it into one event loop and
+  make async cancellation first-class. But it does nothing for axis B — sync jobs still have
+  to run *somewhere* killable — so it is a large rewrite with no safety payoff. Long-term
+  track, not scheduled.
+
+- **Axis B — job isolation.** Only a process can make `timeout` a real guarantee. Measured
+  (CPython 3.12, macOS): `terminate()` kills a sleep-hung child in ~20 ms and a
+  **CPU-spinning one in ~1 ms** — the exact case that poisons the GIL in the thread model
+  (17.6x slowdown from twenty spinners). Dispatch costs 1.5 ms/job (fork) to 25 ms/job
+  (spawn) versus 0.03 ms for a thread — acceptable at Chronis's polling cadence. The real
+  constraint is function resolution: a child process has no registry, so names registered
+  against lambdas/closures cannot be resolved there; a worker-initializer hook is needed.
+  Notably, job `args`/`kwargs` already round-trip through storage as JSON, so the data side
+  of the serialization constraint is already met by contract.
+
+  Subinterpreters (PEP 734) and free-threaded 3.13t would fix the GIL-poisoning but still
+  cannot kill a hung job, and their ecosystems are young — not candidates yet.
+
+The path we would take, when this is picked up: **per-job opt-in process isolation** on top
+of the permit model — `config(isolation="process")`. `WorkerPool` already decoupled capacity
+from threads, so a `ProcessSlot` beside the thread slot is an extension, not a rewrite.
+Threads stay the default (cheap, API unchanged); jobs whose timeout must be a hard guarantee
+opt into a process where timeout means SIGKILL — no zombie, no GIL poisoning. Celery's
+pluggable pools reached the same conclusion.
+
+Deployment-level backstop regardless of model: alert on `abandoned_threads` (or wire it into
+a liveness probe) so a node accumulating zombies gets recycled instead of limping.
+
 ---
 
 ## Known weaknesses (not yet addressed)
-
-### The concurrency model is four models
-
-There are, concurrently: a daemon thread per periodic task (`_PeriodicRunner`), a
-`ThreadPoolExecutor` for sync jobs, a dedicated event-loop thread for async jobs, a
-`threading.Timer` per timed sync job, and the event loop's own default executor for
-post-execution storage writes. Consequences we know about and have not fixed:
-
-- **A timed-out sync job leaks a worker.** Python cannot safely kill a thread, so a timeout
-  marks the job failed and abandons the thread — which keeps occupying a pool slot until it
-  returns, possibly never. (We do release its *queue* slot immediately, so the job is not
-  also blocked from being re-enqueued. The pool slot is still gone.) Enough hung jobs will
-  starve the pool.
-- **`max_workers` does not bound async jobs.** They run on the event loop, not the pool. For
-  an async-heavy workload the only bound is `max_queue_size`.
-- **Timeout semantics differ by function colour.** An async job's timeout is a real
-  cancellation (`asyncio.wait_for`). A sync job's is mark-and-abandon.
-
-An asyncio-native core would collapse most of this. That is a large change and it is not
-scheduled.
 
 ### Misfire policy lives in three places
 

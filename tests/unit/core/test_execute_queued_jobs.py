@@ -190,7 +190,7 @@ class TestQueueSlotsAlwaysReleased:
         scheduler.lock.release = Mock(side_effect=ConnectionError("lock backend down"))
 
         scheduler._execute_queued_jobs()
-        scheduler._executor.shutdown(wait=True)
+        scheduler._workers.shutdown(wait=True)
 
         assert len(executed) == 3
         assert scheduler._job_queue.get_available_slots() == 5
