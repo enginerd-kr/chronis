@@ -7,9 +7,14 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from chronis.core.execution.coordinator import ExecutionCoordinator, _OutcomeGate
+from chronis.core.execution.coordinator import ClaimedJob, ExecutionCoordinator, _OutcomeGate
 from chronis.core.execution.job_executor import JobExecutor
 from chronis.core.state import JobStatus
+
+
+def claimed(job_data, original_scheduled_time=None):
+    """Wrap a raw storage row as a ClaimedJob, as _try_claim_job_with_cas would."""
+    return ClaimedJob(data=job_data, original_scheduled_time=original_scheduled_time)
 
 
 class TestTriggerExecutionLogging:
@@ -34,7 +39,7 @@ class TestTriggerExecutionLogging:
         coordinator.executor.submit = Mock(return_value=Mock(add_done_callback=Mock()))
 
         job_logger = Mock()
-        coordinator._trigger_execution({"job_id": "test-1"}, job_logger, Mock())
+        coordinator._trigger_execution(claimed({"job_id": "test-1"}), job_logger, Mock())
 
         # Verify info was NOT called
         job_logger.info.assert_not_called()
@@ -60,7 +65,7 @@ class TestTriggerExecutionLogging:
 
         # Should raise exception and rollback
         with pytest.raises(Exception, match="Submit failed"):
-            coordinator._trigger_execution({"job_id": "test-1"}, job_logger, Mock())
+            coordinator._trigger_execution(claimed({"job_id": "test-1"}), job_logger, Mock())
 
         # Verify warning was logged (rollback message)
         job_logger.warning.assert_called_once()
@@ -112,7 +117,7 @@ class TestExecuteInBackgroundRetryLogic:
             status_mock.return_value = JobStatus.SCHEDULED
             job_data["trigger_type"] = "interval"
 
-            coordinator._execute_in_background(job_data, Mock())
+            coordinator._execute_in_background(claimed(job_data), Mock())
 
         # Verify retry_count was reset to 0 in a single update_job call
         update_calls = [call for call in storage_mock.method_calls if call[0] == "update_job"]
@@ -159,7 +164,7 @@ class TestScheduleRetryErrorHandling:
         job_logger = Mock()
 
         # Should not raise
-        coordinator._schedule_retry(job_data, 1, job_logger)
+        coordinator._schedule_retry(claimed(job_data), 1, job_logger)
 
         # Verify error was logged
         job_logger.error.assert_called_once()
@@ -355,7 +360,7 @@ class TestExecutorSubmitRollback:
 
         # Should raise RuntimeError
         with pytest.raises(RuntimeError, match="ThreadPool is shutting down"):
-            coordinator._trigger_execution(job_data, job_logger, Mock())
+            coordinator._trigger_execution(claimed(job_data), job_logger, Mock())
 
         # Verify status update - only one call for rollback
         # (RUNNING update now happens in try_execute before calling _trigger_execution)
@@ -398,7 +403,7 @@ class TestExecutorSubmitRollback:
         job_logger = Mock()
 
         # Should not raise
-        coordinator._trigger_execution(job_data, job_logger, Mock())
+        coordinator._trigger_execution(claimed(job_data), job_logger, Mock())
 
         # RUNNING update는 이제 try_execute에서 발생하므로, _trigger_execution에서는 없어야 함
         assert storage_mock.update_job.call_count == 0
@@ -445,7 +450,7 @@ class TestAsyncJobDispatch:
         coordinator._job_executor._async_thread = Mock()
 
         with patch("asyncio.run_coroutine_threadsafe", return_value=mock_future) as mock_rcts:
-            coordinator._trigger_execution(job_data, Mock(), on_complete)
+            coordinator._trigger_execution(claimed(job_data), Mock(), on_complete)
 
         # Async path should be used, not executor.submit
         mock_rcts.assert_called_once()
@@ -477,7 +482,7 @@ class TestAsyncJobDispatch:
         job_data = {"job_id": "test-1", "func_name": "sync_func"}
 
         with patch("asyncio.run_coroutine_threadsafe") as mock_rcts:
-            coordinator._trigger_execution(job_data, Mock(), Mock())
+            coordinator._trigger_execution(claimed(job_data), Mock(), Mock())
 
         executor_mock.submit.assert_called_once()
         mock_rcts.assert_not_called()
@@ -540,7 +545,7 @@ class TestSubmitFailureRollback:
 
         # Original error should propagate, not the rollback error
         with pytest.raises(RuntimeError, match="ThreadPool is shutting down"):
-            coordinator._trigger_execution({"job_id": "test-1"}, job_logger, Mock())
+            coordinator._trigger_execution(claimed({"job_id": "test-1"}), job_logger, Mock())
 
         # Rollback was attempted
         storage_mock.update_job.assert_called_once()
@@ -624,48 +629,44 @@ class TestTryClaimJobWithCas:
         future = (utc_now() + timedelta(hours=1)).isoformat()
         job_data = self._make_job_data(next_run_time=future)
 
-        success, result = coordinator._try_claim_job_with_cas("test-1", job_data)
+        result = coordinator._try_claim_job_with_cas("test-1", job_data)
 
-        assert success is False
         assert result is None
         # CAS should NOT have been called
         coordinator.storage.compare_and_swap_job.assert_not_called()
 
-    def test_cas_success_returns_updated_data(self):
-        """CAS 성공 시 (True, updated_data) 반환."""
+    def test_cas_success_returns_claimed_job(self):
+        """CAS 성공 시 ClaimedJob 반환 (소비한 scheduled time 포함)."""
         coordinator = self._make_coordinator()
         updated_job = {"job_id": "test-1", "status": "running"}
         coordinator.storage.compare_and_swap_job.return_value = (True, updated_job)
 
         job_data = self._make_job_data()
-        success, result = coordinator._try_claim_job_with_cas("test-1", job_data)
+        result = coordinator._try_claim_job_with_cas("test-1", job_data)
 
-        assert success is True
         assert result is not None
-        assert result["status"] == "running"
-        assert "_original_scheduled_time" in result
+        assert result.data["status"] == "running"
+        assert result.original_scheduled_time == job_data["next_run_time"]
+        # the storage row stays a storage row: no magic key smuggled into it
+        assert not any(k.startswith("_") for k in result.data)
 
-    def test_cas_failure_returns_false(self):
-        """CAS 실패 시 (False, None) 반환."""
+    def test_cas_failure_returns_none(self):
+        """CAS 실패 시 None 반환."""
         coordinator = self._make_coordinator()
         coordinator.storage.compare_and_swap_job.return_value = (False, None)
 
         job_data = self._make_job_data()
-        success, result = coordinator._try_claim_job_with_cas("test-1", job_data)
 
-        assert success is False
-        assert result is None
+        assert coordinator._try_claim_job_with_cas("test-1", job_data) is None
 
-    def test_cas_job_not_found_returns_false(self):
-        """Job 미존재(ValueError) 시 (False, None) 반환."""
+    def test_cas_job_not_found_returns_none(self):
+        """Job 미존재(ValueError) 시 None 반환."""
         coordinator = self._make_coordinator()
         coordinator.storage.compare_and_swap_job.side_effect = ValueError("not found")
 
         job_data = self._make_job_data()
-        success, result = coordinator._try_claim_job_with_cas("test-1", job_data)
 
-        assert success is False
-        assert result is None
+        assert coordinator._try_claim_job_with_cas("test-1", job_data) is None
 
     def test_date_trigger_skips_next_run_time_update(self):
         """DATE 트리거는 next_run_time을 업데이트하지 않는다."""
@@ -717,9 +718,9 @@ class TestTryClaimJobWithCas:
         coordinator.storage.compare_and_swap_job.return_value = (True, updated_job)
 
         job_data = self._make_job_data(next_run_time=None)
-        success, result = coordinator._try_claim_job_with_cas("test-1", job_data)
+        result = coordinator._try_claim_job_with_cas("test-1", job_data)
 
-        assert success is True
+        assert result is not None
         # expected_values should only contain status, not next_run_time
         call_args = coordinator.storage.compare_and_swap_job.call_args
         expected_values = call_args[0][1]
@@ -891,7 +892,7 @@ class TestCallbackBothJobAndGlobal:
         }
 
         # Simulate failure with retries remaining
-        coordinator._handle_job_failure(job_data, ValueError("fail"), Mock())
+        coordinator._handle_job_failure(claimed(job_data), ValueError("fail"), Mock())
 
         # Callback should NOT be invoked (retry_count 0 < max_retries 3)
         assert len(failures) == 0
@@ -923,7 +924,7 @@ class TestRetryExponentialBackoff:
             "timezone": "UTC",
         }
 
-        coordinator._schedule_retry(job_data, 1, Mock())
+        coordinator._schedule_retry(claimed(job_data), 1, Mock())
 
         call_args = coordinator.storage.update_job.call_args
         updates = call_args[0][1]
@@ -946,7 +947,7 @@ class TestRetryExponentialBackoff:
             "timezone": "UTC",
         }
 
-        coordinator._schedule_retry(job_data, 2, Mock())
+        coordinator._schedule_retry(claimed(job_data), 2, Mock())
 
         call_args = coordinator.storage.update_job.call_args
         updates = call_args[0][1]
@@ -964,7 +965,7 @@ class TestRetryExponentialBackoff:
             "timezone": "UTC",
         }
 
-        coordinator._schedule_retry(job_data, 3, Mock())
+        coordinator._schedule_retry(claimed(job_data), 3, Mock())
 
         call_args = coordinator.storage.update_job.call_args
         updates = call_args[0][1]
@@ -983,7 +984,7 @@ class TestRetryExponentialBackoff:
         }
 
         # retry_count=7: 60 * 2^6 = 3840 → capped to 3600
-        coordinator._schedule_retry(job_data, 7, Mock())
+        coordinator._schedule_retry(claimed(job_data), 7, Mock())
 
         call_args = coordinator.storage.update_job.call_args
         updates = call_args[0][1]

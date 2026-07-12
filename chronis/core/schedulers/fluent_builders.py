@@ -6,6 +6,12 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
 
+from chronis.core.defaults import (
+    DEFAULT_MISFIRE_THRESHOLD_SECONDS,
+    DEFAULT_PRIORITY,
+    DEFAULT_RETRY_DELAY_SECONDS,
+)
+
 if TYPE_CHECKING:
     from chronis.core.execution.callbacks import OnFailureCallback, OnSuccessCallback
     from chronis.core.jobs.definition import JobInfo
@@ -57,14 +63,14 @@ class FluentJobBuilder:
         self._name: str | None = None
         self._timezone: str = "UTC"
         self._max_retries: int = 0
-        self._retry_delay_seconds: int = 60
+        self._retry_delay_seconds: int = DEFAULT_RETRY_DELAY_SECONDS
         self._timeout_seconds: int | None = None
-        self._priority: int = 5
+        self._priority: int = DEFAULT_PRIORITY
         self._metadata: dict[str, Any] | None = None
         self._on_failure: OnFailureCallback | None = None
         self._on_success: OnSuccessCallback | None = None
         self._if_missed: Literal["skip", "run_once", "run_all"] | None = None
-        self._misfire_threshold_seconds: int = 60
+        self._misfire_threshold_seconds: int = DEFAULT_MISFIRE_THRESHOLD_SECONDS
 
     def every(
         self,

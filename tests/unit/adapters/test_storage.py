@@ -440,15 +440,15 @@ class TestCompareAndSwap:
                 updates={"status": JobStatus.RUNNING.value},
             )
 
-    def test_cas_updates_updated_at(self, storage, sample_job_data):
-        """CAS automatically refreshes updated_at on success."""
+    def test_cas_stores_updated_at_verbatim(self, storage, sample_job_data):
+        """CAS must NOT stamp its own updated_at — core owns that field.
+
+        updated_at is core's liveness lease. An adapter clock refreshing it on every write
+        would make a job whose process died look perpetually alive, and stuck-job recovery
+        would never reclaim it.
+        """
         storage.create_job(sample_job_data)
-        original = storage.get_job("test-job-1")
-        original_updated_at = original["updated_at"]
-
-        import time
-
-        time.sleep(0.01)  # Ensure time difference
+        original_updated_at = storage.get_job("test-job-1")["updated_at"]
 
         success, updated = storage.compare_and_swap_job(
             job_id="test-job-1",
@@ -457,8 +457,18 @@ class TestCompareAndSwap:
         )
 
         assert success is True
-        assert updated["updated_at"] != original_updated_at
-        assert updated["updated_at"] > original_updated_at
+        assert updated["updated_at"] == original_updated_at  # untouched: core sent none
+
+        # ...and when core does send one, it is stored exactly as given
+        supplied = "2030-01-01T00:00:00.000000+00:00"
+        success, updated = storage.compare_and_swap_job(
+            job_id="test-job-1",
+            expected_values={"status": JobStatus.RUNNING.value},
+            updates={"status": JobStatus.SCHEDULED.value, "updated_at": supplied},
+        )
+
+        assert success is True
+        assert updated["updated_at"] == supplied
 
     def test_cas_atomicity_data_unchanged_on_failure(self, storage, sample_job_data):
         """CAS leaves all fields unchanged when comparison fails."""

@@ -1,4 +1,31 @@
-"""Abstract base classes for adapters."""
+"""Abstract base classes for adapters (the ports Chronis core depends on).
+
+Read this before writing an adapter — core correctness depends on three invariants that
+are easy to violate by accident:
+
+**1. Timestamps are canonical UTC strings.**
+Every timestamp Chronis writes (``next_run_time``, ``updated_at``, ``created_at``,
+``last_run_time``) is produced by :func:`chronis.utils.time.canonical_utc`: ISO-8601, UTC,
+explicit ``+00:00`` offset, microsecond precision — ``2026-07-12T09:30:00.123456+00:00``.
+Store them verbatim. Adapters may compare them lexicographically (that is what the
+canonical form is for), but must not reformat them: a ``Z`` suffix or a dropped microsecond
+field sorts wrongly against the values core writes, and due jobs silently stop being due.
+
+**2. ``updated_at`` belongs to core. Never auto-touch it.**
+Core uses ``updated_at`` as a *liveness lease*: a running job's heartbeat refreshes it, and
+:meth:`query_jobs` with ``updated_at_lte`` is how core finds jobs orphaned by a crashed
+process. An adapter that stamps its own clock on every write destroys that signal. Persist
+exactly the value core supplies, and leave it alone when core does not supply one.
+
+**3. Unknown filters must not be ignored.**
+:meth:`query_jobs` filters are a closed, required set (see its docs). An adapter that
+silently drops a filter it does not recognise returns *too many* jobs — and for
+``updated_at_lte`` that means core reclaims jobs that are still running, executing them
+twice. Raise on an unsupported filter rather than ignoring it.
+
+:mod:`chronis.testing` ships an executable conformance suite covering all of the above.
+Run it against your adapter; it is the definition of "compatible", not the prose here.
+"""
 
 from abc import ABC, abstractmethod
 from typing import Any
@@ -9,6 +36,35 @@ from chronis.type_defs import JobStorageData, JobUpdateData
 class JobStorageAdapter(ABC):
     """Job storage adapter abstract class."""
 
+    #: Filter keys query_jobs() must support. A key prefixed "metadata." is also valid.
+    SUPPORTED_FILTERS: frozenset[str] = frozenset(
+        {
+            "status",
+            "trigger_type",
+            "next_run_time_lte",
+            "next_run_time_gte",
+            "updated_at_lte",
+        }
+    )
+
+    def _reject_unknown_filters(self, filters: dict[str, Any]) -> None:
+        """Raise if query_jobs() was handed a filter this adapter would silently drop.
+
+        Call this at the top of query_jobs(). Ignoring an unknown filter returns more jobs
+        than the caller asked for, and core treats the result as filtered — see the module
+        docstring for how that turns into duplicate execution.
+        """
+        unknown = [
+            key
+            for key in filters
+            if key not in self.SUPPORTED_FILTERS and not key.startswith("metadata.")
+        ]
+        if unknown:
+            raise ValueError(
+                f"Unsupported query filter(s): {sorted(unknown)}. "
+                f"Supported: {sorted(self.SUPPORTED_FILTERS)} or 'metadata.<key>'."
+            )
+
     @abstractmethod
     def create_job(self, job_data: JobStorageData) -> JobStorageData:
         """
@@ -18,7 +74,7 @@ class JobStorageAdapter(ABC):
         │                   IMPLEMENTATION CONTRACT                     │
         ├──────────────────────────────────────────────────────────────┤
         │ WHO IMPLEMENTS: Storage adapter developer                    │
-        │ WHO CALLS:      Chronis Core (JobService)                    │
+        │ WHO CALLS:      Chronis Core (BaseScheduler.create_job)      │
         │ WHEN CALLED:    When user creates a job via create_*_job()   │
         └──────────────────────────────────────────────────────────────┘
 
@@ -48,7 +104,7 @@ class JobStorageAdapter(ABC):
         │                   IMPLEMENTATION CONTRACT                     │
         ├──────────────────────────────────────────────────────────────┤
         │ WHO IMPLEMENTS: Storage adapter developer                    │
-        │ WHO CALLS:      Chronis Core (JobService, user queries)      │
+        │ WHO CALLS:      Chronis Core (job lookup, user queries)      │
         │ WHEN CALLED:    When retrieving job details                  │
         └──────────────────────────────────────────────────────────────┘
 
@@ -116,13 +172,22 @@ class JobStorageAdapter(ABC):
         │                   IMPLEMENTATION CONTRACT                     │
         ├──────────────────────────────────────────────────────────────┤
         │ WHO IMPLEMENTS: Storage adapter developer                    │
-        │ WHO CALLS:      Chronis Core (JobService, state transitions) │
+        │ WHO CALLS:      Chronis Core (state transitions, heartbeat)  │
         │ WHEN CALLED:    Status changes, retries, user updates        │
         └──────────────────────────────────────────────────────────────┘
 
+        Apply exactly the fields given, and nothing else.
+
+        ⚠️  Do NOT stamp your own ``updated_at``. Core supplies it (including on the
+        heartbeat that keeps a running job's liveness lease fresh) and reads it back to
+        decide which jobs were orphaned by a dead process. An adapter clock overwriting it
+        makes every job look freshly alive — or, if the clocks disagree, makes live jobs
+        look dead and get executed a second time. Store the value verbatim; if ``updates``
+        has no ``updated_at``, leave the stored one unchanged.
+
         Args:
             job_id: Job ID to update
-            updates: Dictionary of fields to update
+            updates: Dictionary of fields to update (partial; absent fields are untouched)
 
         Returns:
             Updated job data
@@ -162,21 +227,36 @@ class JobStorageAdapter(ABC):
             - MongoDB: Use findAndModify with query conditions
             - InMemory: Direct dict comparison (single-process only)
 
+        ``expected_values`` may name ANY stored field — do not special-case a fixed set.
+        Core currently compares ``status``, ``next_run_time`` and ``updated_at``, and will
+        compare others as it evolves. Comparison is exact equality against the stored value;
+        for timestamps that means byte-for-byte string equality, which is why adapters must
+        store them verbatim (see the module docstring). ``updated_at`` in particular is
+        compared to pin a heartbeat: if it changed since core read the job, the job is still
+        alive and the swap MUST fail.
+
         Example:
-            # Only update if status is still SCHEDULED and next_run_time hasn't changed
+            # Only claim the job if it is still scheduled and still due at the time we saw
             success, updated_job = storage.compare_and_swap_job(
                 job_id="job-123",
-                expected_values={"status": "scheduled", "next_run_time": "2025-01-01T00:00:00Z"},
-                updates={"status": "running", "next_run_time": "2025-01-01T01:00:00Z"}
+                expected_values={
+                    "status": "scheduled",
+                    "next_run_time": "2025-01-01T00:00:00.000000+00:00",
+                },
+                updates={
+                    "status": "running",
+                    "next_run_time": "2025-01-01T01:00:00.000000+00:00",
+                },
             )
             if success:
-                # Job was updated - safe to execute
+                # Job was claimed - safe to execute
             else:
-                # Another instance already updated it - skip execution
+                # Another instance already claimed it - skip execution
 
         Args:
             job_id: Job ID to update
-            expected_values: Dictionary of field-value pairs that must match current values
+            expected_values: Field-value pairs that must all equal the stored values.
+                Any field may appear here.
             updates: Dictionary of fields to update (only applied if all expectations match)
 
         Returns:
@@ -234,21 +314,33 @@ class JobStorageAdapter(ABC):
         │  - last_scheduled_time                                       │
         └──────────────────────────────────────────────────────────────┘
 
-        Common filter patterns:
-            - {"status": "scheduled"}
-            - {"status": "scheduled", "next_run_time_lte": "2025-01-01T00:00:00Z"}
-            - {"metadata.tenant_id": "acme"}  # Multi-tenancy example
-            - Custom filters based on metadata or other fields
+        REQUIRED filters — core relies on every one of these:
+            - ``status``: exact match on job status.
+            - ``next_run_time_lte``: stored ``next_run_time`` <= the given canonical UTC
+              string. This is how core finds due jobs.
+            - ``updated_at_lte``: stored ``updated_at`` <= the given canonical UTC string.
+              This is how core finds jobs orphaned by a crashed process.
+            - ``metadata.<key>``: exact match on a key inside ``metadata`` (multi-tenancy).
 
-        Filter format and interpretation is adapter-specific.
+        Timestamp filters compare canonical UTC strings, so a lexicographic comparison is
+        correct and sufficient (see the module docstring).
+
+        ⚠️  An unrecognised filter MUST raise, not be ignored. Ignoring one widens the
+        result set, and core acts on the result as if it were filtered. Dropping
+        ``updated_at_lte`` in particular makes stuck-job recovery see every RUNNING job as
+        orphaned — it hands healthy, still-running jobs to another worker, and the same job
+        executes twice. Failing loudly at startup beats duplicate execution in production.
 
         Args:
-            filters: Dictionary of filter conditions
+            filters: Dictionary of filter conditions (None = all jobs)
             limit: Maximum number of jobs to return
             offset: Number of jobs to skip (for pagination)
 
         Returns:
             List of jobs matching filters, sorted by next_run_time (oldest first)
+
+        Raises:
+            ValueError: If a filter key is not supported
         """
         pass
 
@@ -293,11 +385,18 @@ class LockAdapter(ABC):
     """
     Distributed lock adapter abstract class.
 
-    Backend-agnostic interface supporting:
-    - Lock ownership tracking (token-based)
-    - Atomic operations (verify ownership before release/extend)
-    - TTL extension for long-running jobs
-    - Optional blocking mode with timeout
+    **The lock is an optimization, not the safety mechanism.** Correctness comes from
+    :meth:`JobStorageAdapter.compare_and_swap_job`: exactly one worker wins the atomic
+    SCHEDULED→RUNNING transition, so a job cannot run twice even with no lock at all. The
+    lock only stops every worker from stampeding the same job and losing the CAS race, and
+    core holds it just across the claim — milliseconds — never for the job's execution.
+
+    That means a scheduler can run with ``lock_adapter=None`` (CAS-only), and that only two
+    methods are required:
+
+    - :meth:`acquire` and :meth:`release` — required.
+    - :meth:`extend` and :meth:`reset` — optional. Core never calls them; they exist for
+      operational tooling. The defaults return False.
     """
 
     @abstractmethod
@@ -403,7 +502,6 @@ class LockAdapter(ABC):
         """
         pass
 
-    @abstractmethod
     def extend(
         self,
         lock_key: str,
@@ -411,14 +509,18 @@ class LockAdapter(ABC):
         owner_id: str | None = None,
     ) -> bool:
         """
-        Extend lock TTL (for long-running jobs).
+        Extend lock TTL. OPTIONAL — core never calls this.
 
         ┌──────────────────────────────────────────────────────────────┐
         │                   IMPLEMENTATION CONTRACT                     │
         ├──────────────────────────────────────────────────────────────┤
-        │ WHO IMPLEMENTS: Lock adapter developer                       │
-        │ WHO CALLS:      Chronis Core, user code                      │
-        │ WHEN CALLED:    During job execution to prevent TTL expiry   │
+        │ WHO IMPLEMENTS: Lock adapter developer (OPTIONAL)            │
+        │ WHO CALLS:      User/operational code only                   │
+        │ WHEN CALLED:    Never by core — it holds locks for ms, and   │
+        │                 job liveness is tracked via updated_at       │
+        │                 heartbeats, not lock TTL                     │
+        │                                                              │
+        │ DEFAULT IMPLEMENTATION: returns False (not supported)        │
         └──────────────────────────────────────────────────────────────┘
 
         Implementation Requirements (ALL backends):
@@ -442,8 +544,9 @@ class LockAdapter(ABC):
             - Owner mismatch (not our lock)
 
         Use Case:
-            Long-running jobs that exceed initial TTL can extend the lock
-            to prevent it from expiring while still working.
+            Operational tooling that holds a lock across work of its own. Core does not:
+            it releases the claim lock as soon as the job is handed to a worker, and a
+            long-running job stays protected by its updated_at heartbeat instead.
 
         Example:
             >>> lock_adapter.acquire("job-123", ttl_seconds=60)
@@ -452,19 +555,20 @@ class LockAdapter(ABC):
             >>> # Continue working...
             >>> lock_adapter.release("job-123")
         """
-        pass
+        return False
 
-    @abstractmethod
     def reset(self, lock_key: str) -> bool:
         """
-        Forcibly delete lock (crash recovery).
+        Forcibly delete lock (crash recovery). OPTIONAL — core never calls this.
 
         ┌──────────────────────────────────────────────────────────────┐
         │                   IMPLEMENTATION CONTRACT                     │
         ├──────────────────────────────────────────────────────────────┤
-        │ WHO IMPLEMENTS: Lock adapter developer                       │
-        │ WHO CALLS:      Admin/maintenance tools                      │
+        │ WHO IMPLEMENTS: Lock adapter developer (OPTIONAL)            │
+        │ WHO CALLS:      Admin/maintenance tools only                 │
         │ WHEN CALLED:    Cleanup of orphaned locks after crashes      │
+        │                                                              │
+        │ DEFAULT IMPLEMENTATION: returns False (not supported)        │
         └──────────────────────────────────────────────────────────────┘
 
         Implementation Requirements:
@@ -487,4 +591,4 @@ class LockAdapter(ABC):
             >>> # After application crash, cleanup orphaned locks
             >>> lock_adapter.reset("job-123")
         """
-        pass
+        return False

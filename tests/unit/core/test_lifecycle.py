@@ -56,17 +56,17 @@ class TestCanExecute:
 
         assert job.can_execute() is False
 
-    def test_pending_job_can_execute(self):
-        """Pending job can execute."""
+    def test_pending_job_cannot_execute(self):
+        """PENDING job은 폴러가 조회하지 않음 → 실행 불가."""
         job = create_test_job(status=JobStatus.PENDING)
 
-        assert job.can_execute() is True
+        assert job.can_execute() is False
 
-    def test_failed_job_can_execute(self):
-        """Failed job can execute (retry)."""
+    def test_failed_job_cannot_execute(self):
+        """FAILED는 종료 상태. 재시도는 job을 SCHEDULED로 되돌려 놓고 실행한다."""
         job = create_test_job(status=JobStatus.FAILED)
 
-        assert job.can_execute() is True
+        assert job.can_execute() is False
 
 
 class TestIsReadyForExecution:

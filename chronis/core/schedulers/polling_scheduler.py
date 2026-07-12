@@ -14,6 +14,11 @@ if TYPE_CHECKING:
 from chronis.adapters.base import JobStorageAdapter, LockAdapter
 from chronis.core.base.scheduler import BaseScheduler
 from chronis.core.common.exceptions import SchedulerError
+from chronis.core.defaults import (
+    DEFAULT_MISFIRE_THRESHOLD_SECONDS,
+    DEFAULT_PRIORITY,
+    DEFAULT_RETRY_DELAY_SECONDS,
+)
 from chronis.core.execution.callbacks import OnFailureCallback, OnSuccessCallback
 from chronis.core.execution.job_queue import JobQueue
 from chronis.core.jobs.definition import JobDefinition, JobInfo
@@ -22,7 +27,7 @@ from chronis.core.schedulers.next_run_calculator import NextRunTimeCalculator
 from chronis.core.state.enums import TriggerType
 from chronis.type_defs import JobStorageData
 from chronis.utils.logging import ContextLogger
-from chronis.utils.time import utc_now
+from chronis.utils.time import canonical_utc, canonical_utc_now, utc_now
 
 
 class _PeriodicRunner:
@@ -101,9 +106,10 @@ class PollingScheduler(BaseScheduler):
     def __init__(
         self,
         storage_adapter: JobStorageAdapter,
-        lock_adapter: LockAdapter,
+        lock_adapter: LockAdapter | None = None,
         polling_interval_seconds: int = 1,
         lock_ttl_seconds: int = 300,
+        liveness_lease_seconds: int | None = None,
         max_workers: int | None = None,
         max_queue_size: int | None = None,
         executor_interval_seconds: int | None = None,
@@ -117,12 +123,23 @@ class PollingScheduler(BaseScheduler):
 
         Args:
             storage_adapter: Job storage adapter (required)
-            lock_adapter: Distributed lock adapter (required)
+            lock_adapter: Distributed lock adapter (optional). Exclusive execution comes
+                from the storage compare-and-swap, not from this lock — without one, workers
+                simply race the CAS and the losers skip the job. Supply one to spare them
+                that wasted round-trip under contention.
             polling_interval_seconds: Polling interval (seconds)
-            lock_ttl_seconds: Lock TTL (seconds)
+            lock_ttl_seconds: TTL of the claim lock (seconds). Core holds that lock only
+                across the claim itself, so this is a safety net for a worker that dies
+                mid-claim — not a bound on how long a job may run.
+            liveness_lease_seconds: How long a running job may go without a heartbeat before
+                it is presumed orphaned by a dead process and handed to another worker
+                (default: lock_ttl_seconds). Heartbeats are sent every lease/3, and recovery
+                triggers at 2x lease. Raise it if your storage writes are slow or your jobs
+                tolerate a slower failover; it does not need to relate to job duration, since
+                a live job keeps heartbeating however long it runs.
             max_workers: Maximum number of worker threads (default: 20)
             max_queue_size: Maximum queue size for backpressure control (default: max_workers * 5)
-            executor_interval_seconds: Executor check interval (default: min(1, polling_interval / 2))
+            executor_interval_seconds: Executor check interval (default: max(1, polling_interval / 2))
             verbose: Enable verbose logging (default: False)
             logger: Custom logger (uses default if None)
             on_failure: Global failure handler for all jobs (optional)
@@ -137,10 +154,17 @@ class PollingScheduler(BaseScheduler):
             raise ValueError(
                 f"polling_interval_seconds should not exceed {self.MAX_POLLING_INTERVAL}"
             )
-        if lock_ttl_seconds < polling_interval_seconds * 2:
+
+        lease_seconds = (
+            liveness_lease_seconds if liveness_lease_seconds is not None else lock_ttl_seconds
+        )
+        # A lease shorter than a couple of polls would expire between heartbeats and get
+        # a healthy job reclaimed — the very duplicate execution the lease exists to prevent.
+        if lease_seconds < polling_interval_seconds * 2:
             raise ValueError(
-                "lock_ttl_seconds should be at least 2x polling_interval_seconds "
-                "to prevent premature lock expiration"
+                "liveness_lease_seconds should be at least 2x polling_interval_seconds, "
+                "otherwise a running job's lease can lapse between heartbeats and the job "
+                "gets reclaimed while it is still running"
             )
 
         super().__init__(
@@ -155,13 +179,14 @@ class PollingScheduler(BaseScheduler):
         )
 
         self.polling_interval_seconds = polling_interval_seconds
+        self.liveness_lease_seconds = lease_seconds
         self.max_queue_size = max_queue_size or (self.max_workers * 5)
         self.executor_interval_seconds = executor_interval_seconds or max(
             1, polling_interval_seconds / 2
         )
-        # Several beats must fit inside the stuck-job cutoff (2x lock_ttl) so a live
-        # job is never mistaken for one orphaned by a dead process.
-        self.heartbeat_interval_seconds = max(1, lock_ttl_seconds / 3)
+        # Several beats must fit inside the recovery cutoff (2x lease) so a live job is
+        # never mistaken for one orphaned by a dead process.
+        self.heartbeat_interval_seconds = max(1, lease_seconds / 3)
 
         self._job_queue = JobQueue(max_queue_size=self.max_queue_size)
         self._node_id = str(uuid.uuid4())
@@ -206,14 +231,16 @@ class PollingScheduler(BaseScheduler):
         """
         Stop scheduler gracefully.
 
-        Waits for all running jobs to complete before shutting down.
-        Both sync and async jobs run in ThreadPoolExecutor, so shutdown
-        blocks until all workers finish.
+        Waits for in-flight jobs to finish: sync jobs on the worker thread pool, async
+        jobs on their own event loop (drained with a 60s ceiling).
 
         Returns:
             Dictionary with shutdown status:
-            - sync_jobs_completed: Always True (ThreadPool waits for completion)
-            - async_jobs_completed: Always True (async jobs run in ThreadPool via asyncio.run)
+            - sync_jobs_completed: Whether the worker pool drained. A job abandoned by a
+              timeout may still be running — its thread cannot be killed — so this reports
+              that the pool shut down, not that every thread is gone.
+            - async_jobs_completed: Whether every in-flight async job finished. False if the
+              60s drain timed out and jobs were abandoned.
             - was_running: Whether scheduler was running before stop
 
         Example:
@@ -228,7 +255,7 @@ class PollingScheduler(BaseScheduler):
             }
 
         self._runner.shutdown(wait=True)
-        self._execution_coordinator.shutdown_async(wait=True)
+        async_drained = self._execution_coordinator.shutdown_async(wait=True)
         self._executor.shutdown(wait=True, cancel_futures=False)
         self._executor_shutdown = True
 
@@ -236,7 +263,7 @@ class PollingScheduler(BaseScheduler):
 
         return {
             "sync_jobs_completed": True,
-            "async_jobs_completed": True,
+            "async_jobs_completed": async_drained,
             "was_running": True,
         }
 
@@ -258,12 +285,13 @@ class PollingScheduler(BaseScheduler):
     def _recover_stuck_jobs(self) -> None:
         """Detect and recover jobs left in RUNNING state by a crashed process.
 
-        A job is considered orphaned only once its updated_at has gone stale. Live jobs
-        keep theirs fresh via ExecutionCoordinator.heartbeat(), so a long-running job is
-        never reclaimed while it is still executing.
+        A job is considered orphaned only once its updated_at has gone stale — i.e. its
+        liveness lease lapsed. Live jobs keep theirs fresh via
+        ExecutionCoordinator.heartbeat(), so a long-running job is never reclaimed while it
+        is still executing, however long it runs.
         """
         try:
-            cutoff = (utc_now() - timedelta(seconds=self.lock_ttl_seconds * 2)).isoformat()
+            cutoff = canonical_utc(utc_now() - timedelta(seconds=self.liveness_lease_seconds * 2))
             stuck_jobs = self.storage.query_jobs(
                 filters={"status": "running", "updated_at_lte": cutoff},
                 limit=10,
@@ -286,7 +314,7 @@ class PollingScheduler(BaseScheduler):
                         expected_values=expected_values,
                         updates={
                             "status": "scheduled",
-                            "updated_at": utc_now().isoformat(),
+                            "updated_at": canonical_utc_now(),
                         },
                     )
                     if not recovered:
@@ -322,7 +350,7 @@ class PollingScheduler(BaseScheduler):
                     job_id = job_data.get("job_id")
                     if not job_id:
                         continue
-                    priority = job_data.get("priority", 5)
+                    priority = job_data.get("priority", DEFAULT_PRIORITY)
                     if self._job_queue.add_job(job_id, priority):
                         added_count += 1
                     else:
@@ -350,11 +378,11 @@ class PollingScheduler(BaseScheduler):
 
         # Over-fetch to account for node-specific hash reordering after re-sorting
         query_limit = int(limit * 1.5 + 1) if limit else None
-        filters = {"status": "scheduled", "next_run_time_lte": current_time.isoformat()}
+        filters = {"status": "scheduled", "next_run_time_lte": canonical_utc(current_time)}
         jobs = self.storage.query_jobs(filters=filters, limit=query_limit)
 
         normal_jobs, misfired_jobs = MisfireDetector.classify_due_jobs(
-            jobs, current_time.isoformat()
+            jobs, canonical_utc(current_time)
         )
 
         if misfired_jobs:
@@ -377,7 +405,7 @@ class PollingScheduler(BaseScheduler):
         # Hash ensures each scheduler instance processes jobs in different order,
         # reducing lock contention in distributed environments
         def sort_key(job: Any) -> tuple[int, int, str]:
-            priority = job.get("priority", 5)
+            priority = job.get("priority", DEFAULT_PRIORITY)
             job_id = job.get("job_id", "")
             next_run = job.get("next_run_time", "")
 
@@ -411,20 +439,20 @@ class PollingScheduler(BaseScheduler):
             self.storage.update_job(
                 job_id,
                 {
-                    "next_run_time": utc_time.isoformat(),
+                    "next_run_time": canonical_utc(utc_time),
                     "next_run_time_local": local_time.isoformat() if local_time else None,
-                    "updated_at": utc_now().isoformat(),
+                    "updated_at": canonical_utc_now(),
                 },
             )
             self.logger.info(
                 "Skipped misfired job, advanced to next run",
                 job_id=job_id,
-                next_run_time=utc_time.isoformat(),
+                next_run_time=canonical_utc(utc_time),
             )
         else:
             self.storage.update_job(
                 job_id,
-                {"status": "failed", "updated_at": utc_now().isoformat()},
+                {"status": "failed", "updated_at": canonical_utc_now()},
             )
             self.logger.warning(
                 "Cannot calculate next run time for misfired job, marking as failed",
@@ -507,11 +535,11 @@ class PollingScheduler(BaseScheduler):
         on_failure: OnFailureCallback | None = None,
         on_success: OnSuccessCallback | None = None,
         max_retries: int = 0,
-        retry_delay_seconds: int = 60,
+        retry_delay_seconds: int = DEFAULT_RETRY_DELAY_SECONDS,
         timeout_seconds: int | None = None,
-        priority: int = 5,
+        priority: int = DEFAULT_PRIORITY,
         if_missed: Literal["skip", "run_once", "run_all"] | None = None,
-        misfire_threshold_seconds: int = 60,
+        misfire_threshold_seconds: int = DEFAULT_MISFIRE_THRESHOLD_SECONDS,
     ) -> JobInfo:
         """Create interval job (runs repeatedly at fixed intervals)."""
         trigger_args = {
@@ -569,11 +597,11 @@ class PollingScheduler(BaseScheduler):
         on_failure: OnFailureCallback | None = None,
         on_success: OnSuccessCallback | None = None,
         max_retries: int = 0,
-        retry_delay_seconds: int = 60,
+        retry_delay_seconds: int = DEFAULT_RETRY_DELAY_SECONDS,
         timeout_seconds: int | None = None,
-        priority: int = 5,
+        priority: int = DEFAULT_PRIORITY,
         if_missed: Literal["skip", "run_once", "run_all"] | None = None,
-        misfire_threshold_seconds: int = 60,
+        misfire_threshold_seconds: int = DEFAULT_MISFIRE_THRESHOLD_SECONDS,
     ) -> JobInfo:
         """Create cron job (runs on specific date/time patterns)."""
         trigger_args = {
@@ -627,11 +655,11 @@ class PollingScheduler(BaseScheduler):
         on_failure: OnFailureCallback | None = None,
         on_success: OnSuccessCallback | None = None,
         max_retries: int = 0,
-        retry_delay_seconds: int = 60,
+        retry_delay_seconds: int = DEFAULT_RETRY_DELAY_SECONDS,
         timeout_seconds: int | None = None,
-        priority: int = 5,
+        priority: int = DEFAULT_PRIORITY,
         if_missed: Literal["skip", "run_once", "run_all"] | None = None,
-        misfire_threshold_seconds: int = 60,
+        misfire_threshold_seconds: int = DEFAULT_MISFIRE_THRESHOLD_SECONDS,
     ) -> JobInfo:
         """Create one-time job (runs once at specific date/time).
 

@@ -5,7 +5,7 @@ from typing import Any
 
 from chronis.adapters.base import JobStorageAdapter
 from chronis.type_defs import JobStorageData, JobUpdateData
-from chronis.utils.time import parse_iso_datetime, utc_now
+from chronis.utils.time import parse_iso_datetime
 
 
 class RedisStorage(JobStorageAdapter):
@@ -244,8 +244,8 @@ class RedisStorage(JobStorageAdapter):
 
         old_status = job_data.get("status")
 
+        # updated_at is core's liveness lease: stored verbatim, never stamped here.
         job_data.update(updates)  # type: ignore[typeddict-item]
-        job_data["updated_at"] = utc_now().isoformat()  # type: ignore[typeddict-item]
 
         pipe = self.redis.pipeline()
 
@@ -310,7 +310,6 @@ class RedisStorage(JobStorageAdapter):
 
                 updated_job_data = job_data.copy()
                 updated_job_data.update(updates)  # type: ignore[typeddict-item]
-                updated_job_data["updated_at"] = utc_now().isoformat()  # type: ignore[typeddict-item]
 
                 pipe.multi()
 
@@ -380,6 +379,8 @@ class RedisStorage(JobStorageAdapter):
         job_ids: set[str] | None = None
 
         if filters:
+            self._reject_unknown_filters(filters)
+
             if "next_run_time_lte" in filters:
                 max_time = filters["next_run_time_lte"]
                 max_score = self._timestamp_to_score(max_time)
@@ -406,6 +407,17 @@ class RedisStorage(JobStorageAdapter):
         jobs = list(jobs_dict.values())
 
         if filters:
+            if "trigger_type" in filters:
+                jobs = [j for j in jobs if j.get("trigger_type") == filters["trigger_type"]]
+
+            if "next_run_time_gte" in filters:
+                lower = filters["next_run_time_gte"]
+                jobs = [
+                    j
+                    for j in jobs
+                    if j.get("next_run_time") is not None and j.get("next_run_time") >= lower
+                ]
+
             if "updated_at_lte" in filters:
                 cutoff = filters["updated_at_lte"]
                 jobs = [

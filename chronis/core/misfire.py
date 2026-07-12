@@ -10,6 +10,8 @@ from datetime import datetime, timedelta
 from enum import Enum
 from typing import TYPE_CHECKING
 
+from chronis.core.defaults import DEFAULT_MISFIRE_THRESHOLD_SECONDS
+
 if TYPE_CHECKING:
     from chronis.type_defs import JobStorageData
 
@@ -21,7 +23,10 @@ class MisfirePolicy(str, Enum):
     Policies:
     - SKIP: Skip missed executions, move to next scheduled time
     - RUN_ONCE: Execute once immediately, then resume schedule
-    - RUN_ALL: Execute all missed runs (up to limit)
+    - RUN_ALL: Work through every missed run, one per polling cycle, until the schedule
+      catches up with the present. There is no cap: a job that was down for a week at a
+      1-second interval has ~600k runs to grind through. Prefer RUN_ONCE unless every
+      missed occurrence genuinely must execute.
 
     Default policies by trigger type:
     - DATE: RUN_ONCE (one-time jobs should run if missed)
@@ -81,7 +86,7 @@ class MisfireDetector:
             return False
 
         next_run_dt = datetime.fromisoformat(next_run)
-        threshold_seconds = job.get("misfire_threshold_seconds", 60)
+        threshold_seconds = job.get("misfire_threshold_seconds", DEFAULT_MISFIRE_THRESHOLD_SECONDS)
         threshold = timedelta(seconds=threshold_seconds)
 
         return next_run_dt + threshold < current_time
@@ -132,7 +137,7 @@ class MisfireDetector:
         next_run_dt = datetime.fromisoformat(next_run)
         delay = current_time - next_run_dt
 
-        threshold_seconds = job.get("misfire_threshold_seconds", 60)
+        threshold_seconds = job.get("misfire_threshold_seconds", DEFAULT_MISFIRE_THRESHOLD_SECONDS)
         threshold = timedelta(seconds=threshold_seconds)
 
         return delay if delay > threshold else None

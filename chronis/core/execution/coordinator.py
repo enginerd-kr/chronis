@@ -5,6 +5,7 @@ import threading
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
@@ -12,6 +13,11 @@ from tenacity import retry, stop_after_attempt, wait_random_exponential
 
 from chronis.adapters.base import JobStorageAdapter, LockAdapter
 from chronis.core.common.exceptions import JobTimeoutError
+from chronis.core.defaults import (
+    DEFAULT_MAX_RETRIES,
+    DEFAULT_RETRY_DELAY_SECONDS,
+    MAX_RETRY_BACKOFF_SECONDS,
+)
 from chronis.core.execution.callbacks import OnFailureCallback, OnSuccessCallback
 from chronis.core.execution.job_executor import JobExecutor
 from chronis.core.jobs.definition import JobInfo
@@ -20,7 +26,60 @@ from chronis.core.state import JobStatus
 from chronis.core.state.enums import TriggerType
 from chronis.type_defs import JobUpdateData
 from chronis.utils.logging import ContextLogger
-from chronis.utils.time import get_timezone, parse_iso_datetime, utc_now
+from chronis.utils.time import (
+    canonical_utc,
+    canonical_utc_now,
+    get_timezone,
+    parse_iso_datetime,
+    utc_now,
+)
+
+
+@dataclass(frozen=True)
+class ClaimedJob:
+    """A job this worker won the CAS for.
+
+    Everything past the claim — execute, succeed, fail, retry — used to re-derive its fields
+    from a raw dict, repeating a fallback default at each call site, and passed the scheduled
+    time it consumed by stuffing an ``_original_scheduled_time`` key into that same dict.
+    Parsing once here keeps the storage row a storage row.
+    """
+
+    data: dict[str, Any]
+    #: The next_run_time this claim consumed; recorded as last_scheduled_time on success.
+    original_scheduled_time: str | None
+
+    @property
+    def job_id(self) -> str:
+        return str(self.data["job_id"])
+
+    @property
+    def func_name(self) -> str:
+        return str(self.data.get("func_name", ""))
+
+    @property
+    def trigger_type(self) -> str:
+        return str(self.data["trigger_type"])
+
+    @property
+    def timezone(self) -> str:
+        return str(self.data.get("timezone", "UTC"))
+
+    @property
+    def timeout_seconds(self) -> int | None:
+        return self.data.get("timeout_seconds")
+
+    @property
+    def retry_count(self) -> int:
+        return int(self.data.get("retry_count", 0))
+
+    @property
+    def max_retries(self) -> int:
+        return int(self.data.get("max_retries", DEFAULT_MAX_RETRIES))
+
+    @property
+    def retry_delay_seconds(self) -> int:
+        return int(self.data.get("retry_delay_seconds", DEFAULT_RETRY_DELAY_SECONDS))
 
 
 class _OutcomeGate:
@@ -51,12 +110,16 @@ class ExecutionCoordinator:
     Manages the job lifecycle: CAS claiming, lock management, status transitions,
     retry scheduling, and callback invocation. Delegates actual function execution
     to JobExecutor.
+
+    The storage CAS is what makes execution exclusive — exactly one worker wins the
+    SCHEDULED→RUNNING swap. The lock is optional (``lock=None``) and only spares the losers
+    the wasted round-trip.
     """
 
     def __init__(
         self,
         storage: JobStorageAdapter,
-        lock: LockAdapter,
+        lock: LockAdapter | None,
         executor: ThreadPoolExecutor,
         function_registry: dict[str, Callable],
         failure_handler_registry: dict[str, OnFailureCallback],
@@ -106,14 +169,14 @@ class ExecutionCoordinator:
                 return False
 
             try:
-                success, updated_job = self._try_claim_job_with_cas(job_id, job_data)
+                claimed = self._try_claim_job_with_cas(job_id, job_data)
 
-                if not success or updated_job is None:
+                if claimed is None:
                     return False
 
                 self._track_running(job_id)
                 try:
-                    self._trigger_execution(updated_job, job_logger, on_complete)
+                    self._trigger_execution(claimed, job_logger, on_complete)
                 except Exception:
                     self._untrack_running(job_id)
                     raise
@@ -146,7 +209,7 @@ class ExecutionCoordinator:
         if not job_ids:
             return
 
-        now = utc_now().isoformat()
+        now = canonical_utc_now()
         for job_id in job_ids:
             try:
                 self.storage.update_job(job_id, {"updated_at": now})
@@ -155,11 +218,18 @@ class ExecutionCoordinator:
 
     @contextmanager
     def _acquire_lock_context(self, lock_key: str) -> Generator[bool, None, None]:
-        """Context manager for lock acquisition and release with retry.
+        """Hold the claim lock across one CAS attempt.
+
+        With no lock adapter configured, this yields True and the CAS alone decides the
+        winner — the lock never provided the exclusion, it only kept losers from racing.
 
         Adapter errors are contained here: a failed acquire yields False rather than
         propagating, so a lock backend hiccup cannot abort the caller's whole batch.
         """
+        if self.lock is None:
+            yield True
+            return
+
         lock_acquired = False
         try:
             lock_acquired = self.lock.acquire(lock_key, self.lock_ttl_seconds, blocking=False)
@@ -175,7 +245,7 @@ class ExecutionCoordinator:
 
     def _trigger_execution(
         self,
-        job_data: dict[str, Any],
+        claimed: ClaimedJob,
         job_logger: ContextLogger,
         on_complete: Callable[[str], None],
     ) -> None:
@@ -183,13 +253,18 @@ class ExecutionCoordinator:
         Trigger job execution with automatic rollback on failure.
 
         Routes async functions to the shared event loop and sync functions
-        to the thread pool executor. For sync jobs with timeout_seconds,
-        a threading.Timer marks the job as failed on timeout without creating
-        zombie threads.
+        to the thread pool executor.
+
+        A sync job that times out cannot be killed — Python has no safe way to stop a
+        thread — so the timeout marks the job failed and abandons the thread. The job is
+        released from this node's bookkeeping at that moment rather than when the thread
+        eventually finishes: a thread that never finishes would otherwise hold its queue
+        slot forever and, because the queue rejects duplicates, block its own retry from
+        ever being picked up here again.
         """
-        job_id = job_data["job_id"]
-        func_name = job_data.get("func_name", "")
-        timeout_seconds = job_data.get("timeout_seconds")
+        job_id = claimed.job_id
+        func_name = claimed.func_name
+        timeout_seconds = claimed.timeout_seconds
 
         def _on_done(_future: Any) -> None:
             self._untrack_running(job_id)
@@ -199,14 +274,14 @@ class ExecutionCoordinator:
             if self._job_executor.is_async(func_name):
                 loop = self._job_executor.ensure_async_loop()
                 future = asyncio.run_coroutine_threadsafe(
-                    self._execute_async(job_data, job_logger), loop
+                    self._execute_async(claimed, job_logger), loop
                 )
                 future.add_done_callback(_on_done)
             else:
                 gate = _OutcomeGate() if timeout_seconds else None
 
                 future = self.executor.submit(
-                    self._execute_in_background, job_data, job_logger, gate
+                    self._execute_in_background, claimed, job_logger, gate
                 )
                 future.add_done_callback(_on_done)
 
@@ -223,8 +298,14 @@ class ExecutionCoordinator:
                             "Job timed out",
                             timeout_seconds=timeout_seconds,
                         )
+
+                        # Hand the slot back now: the abandoned thread may never return, and
+                        # _on_done would never fire. Both calls are idempotent, so the late
+                        # _on_done (if it ever comes) is harmless.
+                        self._untrack_running(job_id)
+                        on_complete(job_id)
                         self._handle_job_failure(
-                            job_data,
+                            claimed,
                             JobTimeoutError(f"Job '{job_id}' timed out after {timeout_seconds}s"),
                             job_logger,
                         )
@@ -253,7 +334,7 @@ class ExecutionCoordinator:
 
     def _execute_in_background(
         self,
-        job_data: dict[str, Any],
+        claimed: ClaimedJob,
         job_logger: ContextLogger,
         gate: _OutcomeGate | None = None,
     ) -> None:
@@ -264,57 +345,61 @@ class ExecutionCoordinator:
                   it is applied, so the Timer and this thread cannot both write one.
         """
         try:
-            self._job_executor.execute_sync(job_data, job_logger)
+            self._job_executor.execute_sync(claimed.data, job_logger)
             if gate and not gate.claim():
                 return  # Timer already claimed the outcome
-            self._handle_job_success(job_data, job_logger)
+            self._handle_job_success(claimed, job_logger)
         except Exception as e:
             if gate and not gate.claim():
                 return  # Timer already claimed the outcome
-            self._handle_job_failure(job_data, e, job_logger)
+            self._handle_job_failure(claimed, e, job_logger)
 
-    async def _execute_async(self, job_data: dict[str, Any], job_logger: ContextLogger) -> None:
+    async def _execute_async(self, claimed: ClaimedJob, job_logger: ContextLogger) -> None:
         """Execute async job on the shared event loop."""
         loop = asyncio.get_running_loop()
         try:
-            await self._job_executor.execute_async(job_data, job_logger)
+            await self._job_executor.execute_async(claimed.data, job_logger)
             # Run sync I/O (storage updates, callbacks) off the event loop
-            await loop.run_in_executor(None, self._handle_job_success, job_data, job_logger)
+            await loop.run_in_executor(None, self._handle_job_success, claimed, job_logger)
         except Exception as e:
-            await loop.run_in_executor(None, self._handle_job_failure, job_data, e, job_logger)
+            await loop.run_in_executor(None, self._handle_job_failure, claimed, e, job_logger)
 
-    def shutdown_async(self, wait: bool = True) -> None:
-        """Shut down the shared async event loop."""
-        self._job_executor.shutdown_async(wait)
+    def shutdown_async(self, wait: bool = True) -> bool:
+        """Shut down the shared async event loop.
 
-    def _handle_job_success(self, job_data: dict[str, Any], job_logger: ContextLogger) -> None:
+        Returns:
+            True if all in-flight async jobs finished; False if the drain timed out.
+        """
+        return self._job_executor.shutdown_async(wait)
+
+    def _handle_job_success(self, claimed: ClaimedJob, job_logger: ContextLogger) -> None:
         """Handle successful job execution (shared by sync and async paths)."""
-        job_id = job_data["job_id"]
+        job_id = claimed.job_id
         now = utc_now()
         try:
             next_status = JobInfo.determine_next_status_after_execution(
-                trigger_type=job_data["trigger_type"], execution_succeeded=True
+                trigger_type=claimed.trigger_type, execution_succeeded=True
             )
 
             if next_status is None:
                 self.storage.delete_job(job_id)
+                self._forget_job_handlers(job_id)
             else:
                 updates: JobUpdateData = {
                     "status": next_status.value,
-                    "updated_at": now.isoformat(),
+                    "updated_at": canonical_utc(now),
                 }
 
-                if job_data.get("retry_count", 0) > 0:
+                if claimed.retry_count > 0:
                     updates["retry_count"] = 0
 
-                original_scheduled_time = job_data.get("_original_scheduled_time")
-                if original_scheduled_time:
-                    updates["last_scheduled_time"] = original_scheduled_time
-                    updates["last_run_time"] = now.isoformat()
+                if claimed.original_scheduled_time:
+                    updates["last_scheduled_time"] = claimed.original_scheduled_time
+                    updates["last_run_time"] = canonical_utc(now)
 
                 self.storage.update_job(job_id, updates)
 
-            self._invoke_success_callback(job_id, job_data)
+            self._invoke_success_callback(job_id, claimed.data)
         except Exception as e:
             job_logger.error(
                 "Failed during post-execution success handling",
@@ -325,23 +410,20 @@ class ExecutionCoordinator:
 
     def _handle_job_failure(
         self,
-        job_data: dict[str, Any],
+        claimed: ClaimedJob,
         error: Exception,
         job_logger: ContextLogger,
     ) -> None:
         """Handle failed job execution (shared by sync and async paths)."""
-        job_id = job_data["job_id"]
+        job_id = claimed.job_id
         job_logger.error("Execution failed", error=str(error), exc_info=True)
 
         try:
-            retry_count = job_data.get("retry_count", 0)
-            max_retries = job_data.get("max_retries", 0)
-
-            if retry_count < max_retries:
-                self._schedule_retry(job_data, retry_count + 1, job_logger)
+            if claimed.retry_count < claimed.max_retries:
+                self._schedule_retry(claimed, claimed.retry_count + 1, job_logger)
             else:
                 self._update_job_status(job_id, JobStatus.FAILED)
-                self._invoke_failure_callback(job_id, error, job_data)
+                self._invoke_failure_callback(job_id, error, claimed.data)
         except Exception as e:
             job_logger.error(
                 "Failed during post-execution failure handling",
@@ -350,9 +432,7 @@ class ExecutionCoordinator:
                 exc_info=True,
             )
 
-    def _try_claim_job_with_cas(
-        self, job_id: str, job_data: dict[str, Any]
-    ) -> tuple[bool, dict[str, Any] | None]:
+    def _try_claim_job_with_cas(self, job_id: str, job_data: dict[str, Any]) -> ClaimedJob | None:
         """
         Try to claim a job for execution using Compare-and-Swap (CAS) pattern.
 
@@ -365,10 +445,10 @@ class ExecutionCoordinator:
             job_data: Job data from queue (may be stale)
 
         Returns:
-            Tuple of (success, updated_job_data)
+            The claimed job, or None if another worker got there first.
         """
         trigger_type = job_data["trigger_type"]
-        current_time_str = utc_now().isoformat()
+        current_time = utc_now()
 
         expected_values = {
             "status": JobStatus.SCHEDULED.value,
@@ -376,13 +456,15 @@ class ExecutionCoordinator:
 
         queue_next_run = job_data.get("next_run_time")
         if queue_next_run:
-            if queue_next_run > current_time_str:
-                return (False, None)
+            # Compare instants, not strings. The CAS below still pins the stored string
+            # verbatim, but "is this job due?" must not depend on timestamp formatting.
+            if parse_iso_datetime(queue_next_run) > current_time:
+                return None
             expected_values["next_run_time"] = queue_next_run
 
         updates: JobUpdateData = {
             "status": JobStatus.RUNNING.value,
-            "updated_at": current_time_str,
+            "updated_at": canonical_utc(current_time),
         }
 
         if trigger_type != TriggerType.DATE.value:
@@ -405,7 +487,7 @@ class ExecutionCoordinator:
                 )
 
             if utc_time:
-                updates["next_run_time"] = utc_time.isoformat()
+                updates["next_run_time"] = canonical_utc(utc_time)
                 if local_time:
                     updates["next_run_time_local"] = local_time.isoformat()
 
@@ -414,12 +496,20 @@ class ExecutionCoordinator:
                 job_id, expected_values, updates
             )
             if success and updated_job:
-                result = dict(updated_job)
-                result["_original_scheduled_time"] = queue_next_run
-                return (True, result)
-            return (False, None)
+                return ClaimedJob(data=dict(updated_job), original_scheduled_time=queue_next_run)
+            return None
         except Exception:
-            return (False, None)
+            return None
+
+    def _forget_job_handlers(self, job_id: str) -> None:
+        """Drop a deleted job's callbacks.
+
+        The registries are keyed by job_id and nothing else removes from them, so a
+        long-lived process creating one-shot jobs with callbacks would accumulate an entry
+        per job forever.
+        """
+        self.failure_handler_registry.pop(job_id, None)
+        self.success_handler_registry.pop(job_id, None)
 
     def _update_job_status(self, job_id: str, status: JobStatus) -> None:
         """Update job status in storage."""
@@ -427,7 +517,7 @@ class ExecutionCoordinator:
             job_id,
             {
                 "status": status.value,
-                "updated_at": utc_now().isoformat(),
+                "updated_at": canonical_utc_now(),
             },
         )
 
@@ -468,20 +558,20 @@ class ExecutionCoordinator:
             )
 
     def _schedule_retry(
-        self, job_data: dict[str, Any], next_retry_count: int, job_logger: ContextLogger
+        self, claimed: ClaimedJob, next_retry_count: int, job_logger: ContextLogger
     ) -> None:
         """
         Schedule job retry with exponential backoff.
 
         Backoff formula: delay = base_delay * (2 ^ (retry_count - 1)), capped at 3600s.
         """
-        job_id = job_data["job_id"]
-        base_delay = job_data.get("retry_delay_seconds", 60)
-        timezone = job_data.get("timezone", "UTC")
+        job_id = claimed.job_id
+        base_delay = claimed.retry_delay_seconds
+        timezone = claimed.timezone
         now = utc_now()
 
         # Exponential backoff: 60s, 120s, 240s, 480s, 960s, 1800s, 3600s (cap)
-        delay_seconds = min(base_delay * (2 ** (next_retry_count - 1)), 3600)
+        delay_seconds = min(base_delay * (2 ** (next_retry_count - 1)), MAX_RETRY_BACKOFF_SECONDS)
 
         next_run_time = now + timedelta(seconds=delay_seconds)
         tz = get_timezone(timezone)
@@ -492,18 +582,17 @@ class ExecutionCoordinator:
                 job_id,
                 {
                     "retry_count": next_retry_count,
-                    "next_run_time": next_run_time.isoformat(),
+                    "next_run_time": canonical_utc(next_run_time),
                     "next_run_time_local": next_run_time_local.isoformat(),
                     "status": JobStatus.SCHEDULED.value,
-                    "updated_at": now.isoformat(),
+                    "updated_at": canonical_utc(now),
                 },
             )
 
-            max_retries = job_data.get("max_retries", 0)
             job_logger.warning(
                 "Retry scheduled",
                 attempt=next_retry_count,
-                max_retries=max_retries,
+                max_retries=claimed.max_retries,
                 delay_seconds=delay_seconds,
             )
         except Exception as e:
@@ -516,7 +605,8 @@ class ExecutionCoordinator:
     )
     def _release_lock_with_retry(self, lock_key: str) -> None:
         """Release lock with automatic retry and jitter."""
-        self.lock.release(lock_key)
+        if self.lock is not None:
+            self.lock.release(lock_key)
 
     def _try_release_lock(self, lock_key: str) -> None:
         """Try to release lock, swallowing any error.
