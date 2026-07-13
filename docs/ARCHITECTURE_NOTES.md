@@ -84,10 +84,47 @@ at the two things that *do* stop the work: a timeout on the blocking call itself
 about; nor are functions unknown to this process, where we cannot tell which colour the
 executing pod will find.
 
-### Beyond threads: execution models considered
+### `isolation="process"`: making the timeout real
 
-The thread model's residual problems are really two independent axes, and the candidate
-models each fix a different one:
+For work whose end you cannot guarantee, `config(isolation="process")` runs the job in a
+child process — and there, the timeout is a stop button rather than a verdict. On expiry the
+child is killed and everything it held goes with it: sockets, memory, the CPU it was burning.
+No abandoned thread, and no GIL poisoning from a spinner (measured: `terminate()` kills a
+sleep-hung child in ~20 ms and a **CPU-spinning one in ~1 ms** — the case that costs the
+thread model a 17.6x slowdown from twenty spinners).
+
+It is opt-in, not the default, because the child is a fresh interpreter. It costs a spawn per
+run (~25 ms — irrelevant for the `timeout=300` jobs this is for), it cannot see this
+process's state (connection pools, caches, the registry), and everything it needs must be
+importable. So the default stays what most jobs want — cheap, shared, in-process — and the
+jobs that reach outside your control opt out of it.
+
+Two guardrails, enforced at `create_job` rather than on every run:
+
+- **The function must be module-level.** The child resolves it by import path; a lambda or a
+  closure has no import path to resolve. (Job `args`/`kwargs` already round-trip through
+  storage as JSON, so the data side was never a problem.)
+- **Async jobs are refused.** `asyncio.wait_for` already cancels them for real, which is the
+  guarantee isolation exists to provide for sync jobs.
+
+Implementation notes worth knowing:
+
+- **`spawn`, never `fork`.** Chronis is multi-threaded (pollers, the heartbeat, workers), and
+  `fork()` in a threaded process copies locks in whatever state they were in — a lock another
+  thread held at fork time stays locked in the child, forever. `fork` would be 1.5 ms instead
+  of 25 ms; it is not worth a deadlock.
+- **No timer, no outcome gate.** The waiting thread simply `join(timeout=...)`s the child and
+  kills it if it is still alive. Because *we* do the killing, that thread always returns —
+  the abandonment problem cannot arise. The permit machinery is reused unchanged.
+- **A child that dies without reporting** (OOM kill, `os._exit`) is a job failure, not a hang.
+  `poll()` cannot distinguish EOF from a pending message, so the pipe's `EOFError` is the
+  signal.
+
+Still open: process-per-job could become a **persistent worker pool** (dispatch measured at
+0.049 ms/job via IPC, versus 25 ms per spawn). Worth doing if isolated jobs ever run hot;
+today they are by definition the slow, risky ones.
+
+### Beyond threads: the models not taken
 
 - **Axis A — scheduler machinery.** Three daemon loops plus a `threading.Timer` per timed
   job is inelegant. An asyncio-native core would collapse all of it into one event loop and
@@ -95,25 +132,10 @@ models each fix a different one:
   to run *somewhere* killable — so it is a large rewrite with no safety payoff. Long-term
   track, not scheduled.
 
-- **Axis B — job isolation.** Only a process can make `timeout` a real guarantee. Measured
-  (CPython 3.12, macOS): `terminate()` kills a sleep-hung child in ~20 ms and a
-  **CPU-spinning one in ~1 ms** — the exact case that poisons the GIL in the thread model
-  (17.6x slowdown from twenty spinners). Dispatch costs 1.5 ms/job (fork) to 25 ms/job
-  (spawn) versus 0.03 ms for a thread — acceptable at Chronis's polling cadence. The real
-  constraint is function resolution: a child process has no registry, so names registered
-  against lambdas/closures cannot be resolved there; a worker-initializer hook is needed.
-  Notably, job `args`/`kwargs` already round-trip through storage as JSON, so the data side
-  of the serialization constraint is already met by contract.
-
-  Subinterpreters (PEP 734) and free-threaded 3.13t would fix the GIL-poisoning but still
-  cannot kill a hung job, and their ecosystems are young — not candidates yet.
-
-The path we would take, when this is picked up: **per-job opt-in process isolation** on top
-of the permit model — `config(isolation="process")`. `WorkerPool` already decoupled capacity
-from threads, so a `ProcessSlot` beside the thread slot is an extension, not a rewrite.
-Threads stay the default (cheap, API unchanged); jobs whose timeout must be a hard guarantee
-opt into a process where timeout means SIGKILL — no zombie, no GIL poisoning. Celery's
-pluggable pools reached the same conclusion.
+- **Subinterpreters (PEP 734) and free-threading (3.13t+)** would fix the GIL poisoning but
+  still cannot kill a hung job, and their ecosystems are young. Worth revisiting when
+  free-threaded builds are mainstream: the "spinning zombie" row in the cost table above
+  disappears, which changes the default-isolation argument.
 
 Deployment-level backstop regardless of model: alert on `abandoned_threads` (or wire it into
 a liveness probe) so a node accumulating zombies gets recycled instead of limping.

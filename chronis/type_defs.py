@@ -5,6 +5,7 @@ from typing import Any, Literal, NotRequired, TypedDict
 type TriggerTypeStr = Literal["interval", "cron", "date"]
 type JobStatusStr = Literal["pending", "scheduled", "running", "paused", "failed"]
 type MisfirePolicyStr = Literal["skip", "run_once", "run_all"]
+type IsolationStr = Literal["thread", "process"]
 
 
 class JobStorageData(TypedDict):
@@ -29,6 +30,7 @@ class JobStorageData(TypedDict):
     retry_count: int
     timeout_seconds: int | None
     priority: int
+    isolation: IsolationStr
     if_missed: MisfirePolicyStr
     misfire_threshold_seconds: int
     last_run_time: str | None

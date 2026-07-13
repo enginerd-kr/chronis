@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Any, Literal
 
 from chronis.core.defaults import (
+    DEFAULT_ISOLATION,
     DEFAULT_MISFIRE_THRESHOLD_SECONDS,
     DEFAULT_PRIORITY,
     DEFAULT_RETRY_DELAY_SECONDS,
@@ -66,6 +67,7 @@ class FluentJobBuilder:
         self._retry_delay_seconds: int = DEFAULT_RETRY_DELAY_SECONDS
         self._timeout_seconds: int | None = None
         self._priority: int = DEFAULT_PRIORITY
+        self._isolation: Literal["thread", "process"] = DEFAULT_ISOLATION
         self._metadata: dict[str, Any] | None = None
         self._on_failure: OnFailureCallback | None = None
         self._on_success: OnSuccessCallback | None = None
@@ -208,6 +210,7 @@ class FluentJobBuilder:
         retry_delay: int | None = None,
         timeout: int | None = None,
         priority: int | None = None,
+        isolation: Literal["thread", "process"] | None = None,
         metadata: dict[str, Any] | None = None,
         on_success: OnSuccessCallback | None = None,
         on_failure: OnFailureCallback | None = None,
@@ -233,6 +236,13 @@ class FluentJobBuilder:
                 scheduler.get_worker_status()['abandoned_threads']; a number that keeps
                 climbing means jobs are hanging well past their timeout.
             priority: Job priority (0-10, higher = more urgent)
+            isolation: Where the job runs. "thread" (default) shares this process — cheap,
+                and the job sees whatever the process already has (connection pools, caches).
+                "process" runs it in a child process, which is the only way a timeout can
+                actually *stop* the job: on expiry the child is killed, and everything it
+                held — sockets, memory, CPU — goes with it. Costs a process spawn per run
+                and the job cannot reach this process's state, so reserve it for work whose
+                end you cannot guarantee: third-party APIs, unfamiliar libraries.
             metadata: Custom metadata dict
             on_success: Success callback
             on_failure: Failure callback
@@ -256,6 +266,8 @@ class FluentJobBuilder:
             self._timeout_seconds = timeout
         if priority is not None:
             self._priority = priority
+        if isolation is not None:
+            self._isolation = isolation
         if metadata is not None:
             if self._metadata is None:
                 self._metadata = {}
@@ -310,6 +322,7 @@ class FluentJobBuilder:
             "retry_delay_seconds": self._retry_delay_seconds,
             "timeout_seconds": self._timeout_seconds,
             "priority": self._priority,
+            "isolation": self._isolation,
             "if_missed": self._if_missed,
             "misfire_threshold_seconds": self._misfire_threshold_seconds,
         }

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import BaseModel, ConfigDict, field_validator
 
 from chronis.core.defaults import (
+    DEFAULT_ISOLATION,
     DEFAULT_MISFIRE_THRESHOLD_SECONDS,
     DEFAULT_PRIORITY,
     DEFAULT_RETRY_DELAY_SECONDS,
@@ -49,6 +50,7 @@ class JobDefinition(BaseModel):
     retry_delay_seconds: int = DEFAULT_RETRY_DELAY_SECONDS
     timeout_seconds: int | None = None
     priority: int = DEFAULT_PRIORITY
+    isolation: Literal["thread", "process"] = DEFAULT_ISOLATION
     if_missed: Literal["skip", "run_once", "run_all"] | None = None
     misfire_threshold_seconds: int = DEFAULT_MISFIRE_THRESHOLD_SECONDS
 
@@ -143,6 +145,7 @@ class JobDefinition(BaseModel):
             "retry_count": 0,
             "timeout_seconds": self.timeout_seconds,
             "priority": self.priority,
+            "isolation": self.isolation,
             "if_missed": self.if_missed,
             "misfire_threshold_seconds": self.misfire_threshold_seconds,
             "last_run_time": None,
@@ -181,6 +184,7 @@ class JobInfo:
     retry_count: int = 0
     timeout_seconds: int | None = None
     priority: int = DEFAULT_PRIORITY
+    isolation: str = DEFAULT_ISOLATION
     if_missed: str | None = None
     misfire_threshold_seconds: int = DEFAULT_MISFIRE_THRESHOLD_SECONDS
     last_run_time: datetime | None = None
@@ -212,6 +216,7 @@ class JobInfo:
             retry_count=data.get("retry_count", 0),
             timeout_seconds=data.get("timeout_seconds"),
             priority=data.get("priority", DEFAULT_PRIORITY),
+            isolation=data.get("isolation", DEFAULT_ISOLATION),
             if_missed=data.get("if_missed"),
             misfire_threshold_seconds=data.get(
                 "misfire_threshold_seconds", DEFAULT_MISFIRE_THRESHOLD_SECONDS

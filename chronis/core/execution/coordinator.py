@@ -11,14 +11,16 @@ from typing import Any
 from tenacity import retry, stop_after_attempt, wait_random_exponential
 
 from chronis.adapters.base import JobStorageAdapter, LockAdapter
-from chronis.core.common.exceptions import JobTimeoutError
+from chronis.core.common.exceptions import FunctionNotRegisteredError, JobTimeoutError
 from chronis.core.defaults import (
+    DEFAULT_ISOLATION,
     DEFAULT_MAX_RETRIES,
     DEFAULT_RETRY_DELAY_SECONDS,
     MAX_RETRY_BACKOFF_SECONDS,
 )
 from chronis.core.execution.callbacks import OnFailureCallback, OnSuccessCallback
 from chronis.core.execution.job_executor import JobExecutor
+from chronis.core.execution.process_runner import ProcessRunner
 from chronis.core.execution.worker_pool import Slot, WorkerPool
 from chronis.core.jobs.definition import JobInfo
 from chronis.core.schedulers.next_run_calculator import NextRunTimeCalculator
@@ -68,6 +70,11 @@ class ClaimedJob:
     @property
     def timeout_seconds(self) -> int | None:
         return self.data.get("timeout_seconds")
+
+    @property
+    def isolation(self) -> str:
+        """ "thread" (default) or "process" — where the job function runs."""
+        return str(self.data.get("isolation", DEFAULT_ISOLATION))
 
     @property
     def retry_count(self) -> int:
@@ -143,6 +150,7 @@ class ExecutionCoordinator:
         self.verbose = verbose
 
         self._job_executor = JobExecutor(function_registry, logger)
+        self._process_runner = ProcessRunner(logger)
 
         self._running_job_ids: set[str] = set()
         self._running_lock = threading.Lock()
@@ -268,15 +276,20 @@ class ExecutionCoordinator:
         """
         Start the job on its slot, rolling the job back if it cannot be started at all.
 
-        Async functions run on the shared event loop, sync functions on a worker thread.
-        Both hold the same kind of slot, so ``max_workers`` bounds them together.
+        Three routes, all holding the same kind of slot so ``max_workers`` bounds them
+        together:
 
-        A sync job that times out cannot be killed — Python has no safe way to stop a
-        thread — so the timeout marks the job failed and abandons the thread. Everything the
-        job was holding is handed back at that moment rather than when the thread eventually
-        returns (it may never): its slot, its place in the queue, and its heartbeat. Waiting
-        for the thread instead would let a handful of hung jobs consume every slot and stop
-        the node executing anything at all.
+        - **async** — on the shared event loop. Its timeout is a real cancellation.
+        - **process** (``isolation="process"``) — in a child process, on a worker thread that
+          simply waits for it. Its timeout is a kill, and because we are the ones doing the
+          killing, that waiting thread is always released. No timer, no abandonment.
+        - **thread** (the default) — on a worker thread, with a ``threading.Timer`` for the
+          timeout. This is the one that cannot be stopped: Python has no safe way to kill a
+          thread, so the timeout marks the job failed and abandons the thread. Everything the
+          job was holding is handed back at that moment rather than when the thread eventually
+          returns (it may never): its slot, its place in the queue, and its heartbeat. Waiting
+          for the thread instead would let a handful of hung jobs consume every slot and stop
+          the node executing anything at all.
         """
         job_id = claimed.job_id
         func_name = claimed.func_name
@@ -300,6 +313,19 @@ class ExecutionCoordinator:
                     _finish()
 
                 future.add_done_callback(_on_async_done)
+            elif claimed.isolation == "process":
+                # No timer and no outcome gate: the child is killed on expiry, so the waiting
+                # thread always returns and there is only ever one outcome to record.
+                def _run_isolated() -> None:
+                    try:
+                        self._execute_in_process(claimed, job_logger)
+                        self._handle_job_success(claimed, job_logger)
+                    except Exception as e:
+                        self._handle_job_failure(claimed, e, job_logger)
+                    finally:
+                        _finish()
+
+                slot.run(_run_isolated, name=f"chronis-wait-{job_id}")
             else:
                 gate = _OutcomeGate() if timeout_seconds else None
 
@@ -381,6 +407,30 @@ class ExecutionCoordinator:
                 "Failed to rollback job after it could not be started",
                 error=str(rollback_error),
             )
+
+    def _execute_in_process(self, claimed: ClaimedJob, job_logger: ContextLogger) -> None:
+        """Run an isolated job in a child process and block until it is done or killed.
+
+        The function is resolved here, in the parent, and handed to the child — which
+        unpickles it by import path. That is why an isolated job must be a module-level
+        function: a lambda or a closure has no import path to unpickle from. create_job()
+        rejects those up front rather than letting every run fail.
+        """
+        func = self.function_registry.get(claimed.func_name)
+        if not func:
+            raise FunctionNotRegisteredError(
+                f"Function '{claimed.func_name}' is not registered. "
+                "Call scheduler.register_job_function(name, func) before creating jobs."
+            )
+
+        self._process_runner.run(
+            func=func,
+            args=tuple(claimed.data.get("args", [])),
+            kwargs=claimed.data.get("kwargs", {}),
+            timeout_seconds=claimed.timeout_seconds,
+            job_id=claimed.job_id,
+            job_logger=job_logger,
+        )
 
     def _execute_in_background(
         self,
