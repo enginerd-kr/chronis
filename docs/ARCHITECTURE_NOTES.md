@@ -76,6 +76,14 @@ Timeouts therefore mean different things by function colour, and this is documen
 sync job is marked failed and abandoned. Both raise `JobTimeoutError` and take the same
 retry / `on_failure` path.
 
+Because `timeout=300` reads as "this job stops after 300 seconds" and on a sync job it does
+not, `create_job` warns when a timeout is set on a locally-registered sync function. The
+warning is the honest version of the contract — a verdict, not a stop button — and it points
+at the two things that *do* stop the work: a timeout on the blocking call itself
+(`requests.get(..., timeout=...)`), or writing the job as async. Async jobs are not warned
+about; nor are functions unknown to this process, where we cannot tell which colour the
+executing pod will find.
+
 ### Beyond threads: execution models considered
 
 The thread model's residual problems are really two independent axes, and the candidate
