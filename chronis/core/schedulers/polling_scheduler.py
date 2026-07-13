@@ -15,6 +15,7 @@ from chronis.adapters.base import JobStorageAdapter, LockAdapter
 from chronis.core.base.scheduler import BaseScheduler
 from chronis.core.common.exceptions import SchedulerError
 from chronis.core.defaults import (
+    DEFAULT_ISOLATION,
     DEFAULT_MISFIRE_THRESHOLD_SECONDS,
     DEFAULT_PRIORITY,
     DEFAULT_RETRY_DELAY_SECONDS,
@@ -553,6 +554,7 @@ class PollingScheduler(BaseScheduler):
         retry_delay_seconds: int = DEFAULT_RETRY_DELAY_SECONDS,
         timeout_seconds: int | None = None,
         priority: int = DEFAULT_PRIORITY,
+        isolation: Literal["thread", "process"] = DEFAULT_ISOLATION,
         if_missed: Literal["skip", "run_once", "run_all"] | None = None,
         misfire_threshold_seconds: int = DEFAULT_MISFIRE_THRESHOLD_SECONDS,
     ) -> JobInfo:
@@ -588,6 +590,7 @@ class PollingScheduler(BaseScheduler):
                 retry_delay_seconds=retry_delay_seconds,
                 timeout_seconds=timeout_seconds,
                 priority=priority,
+                isolation=isolation,
                 if_missed=if_missed,
                 misfire_threshold_seconds=misfire_threshold_seconds,
             )
@@ -615,6 +618,7 @@ class PollingScheduler(BaseScheduler):
         retry_delay_seconds: int = DEFAULT_RETRY_DELAY_SECONDS,
         timeout_seconds: int | None = None,
         priority: int = DEFAULT_PRIORITY,
+        isolation: Literal["thread", "process"] = DEFAULT_ISOLATION,
         if_missed: Literal["skip", "run_once", "run_all"] | None = None,
         misfire_threshold_seconds: int = DEFAULT_MISFIRE_THRESHOLD_SECONDS,
     ) -> JobInfo:
@@ -652,6 +656,7 @@ class PollingScheduler(BaseScheduler):
                 retry_delay_seconds=retry_delay_seconds,
                 timeout_seconds=timeout_seconds,
                 priority=priority,
+                isolation=isolation,
                 if_missed=if_missed,
                 misfire_threshold_seconds=misfire_threshold_seconds,
             )
@@ -673,6 +678,7 @@ class PollingScheduler(BaseScheduler):
         retry_delay_seconds: int = DEFAULT_RETRY_DELAY_SECONDS,
         timeout_seconds: int | None = None,
         priority: int = DEFAULT_PRIORITY,
+        isolation: Literal["thread", "process"] = DEFAULT_ISOLATION,
         if_missed: Literal["skip", "run_once", "run_all"] | None = None,
         misfire_threshold_seconds: int = DEFAULT_MISFIRE_THRESHOLD_SECONDS,
     ) -> JobInfo:
@@ -700,6 +706,7 @@ class PollingScheduler(BaseScheduler):
                 retry_delay_seconds=retry_delay_seconds,
                 timeout_seconds=timeout_seconds,
                 priority=priority,
+                isolation=isolation,
                 if_missed=if_missed,
                 misfire_threshold_seconds=misfire_threshold_seconds,
             )
