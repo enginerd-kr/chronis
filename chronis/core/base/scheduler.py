@@ -1,6 +1,7 @@
 """Base scheduler abstract class."""
 
 import inspect
+import pickle
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -177,6 +178,7 @@ class BaseScheduler(ABC):
                 self._success_handler_registry[job.job_id] = job.on_success
 
         self._ensure_function_registered(job)
+        self._validate_process_isolation(job)
         self._warn_if_timeout_is_not_enforceable(job)
 
         job_data = job.to_dict()
@@ -185,6 +187,44 @@ class BaseScheduler(ABC):
             return JobInfo.from_dict(result)  # type: ignore[arg-type]
         except ValueError as e:
             raise JobAlreadyExistsError(str(e)) from e
+
+    def _validate_process_isolation(self, job: JobDefinition) -> None:
+        """Reject isolated jobs that could never run, at creation rather than every run.
+
+        An isolated job is handed to a child process, which unpickles the function by its
+        import path. A lambda or a closure has no import path, so it cannot cross — and the
+        job would fail on every single run with a pickling error deep in the machinery.
+        Better to say so now.
+
+        Raises:
+            ValueError: The function cannot cross a process boundary, or the job is async.
+        """
+        if job.isolation != "process":
+            return
+
+        with self._registry_lock:
+            func = self._job_registry.get(job.func_name)
+
+        if func is None:
+            return  # not ours to run; the process that has it will validate its own copy
+
+        if inspect.iscoroutinefunction(func):
+            raise ValueError(
+                f"Job '{job.job_id}' is async and cannot use isolation='process'. Async jobs "
+                "already get a real timeout: asyncio.wait_for genuinely cancels them, which "
+                "is what process isolation exists to provide for sync jobs."
+            )
+
+        try:
+            pickle.dumps(func)
+        except Exception as e:
+            raise ValueError(
+                f"Job '{job.job_id}' cannot use isolation='process': the function "
+                f"'{job.func_name}' cannot be sent to a child process ({e}). The child "
+                "resolves it by import path, so it must be a module-level function — "
+                "lambdas, closures and locally-defined functions have no import path to "
+                "resolve. Move it to module level, or drop isolation='process'."
+            ) from e
 
     def _warn_if_timeout_is_not_enforceable(self, job: JobDefinition) -> None:
         """Warn when a timeout will be recorded but cannot actually be enforced.
@@ -195,9 +235,10 @@ class BaseScheduler(ABC):
         Users reasonably read ``timeout=300`` as "this job stops after 300s", so say plainly
         that it does not.
 
-        Async jobs are not warned about: their timeout is a real cancellation.
+        Silent for the two cases where the timeout is real: async jobs (asyncio.wait_for
+        cancels them) and isolated jobs (the child process is killed).
         """
-        if not job.timeout_seconds:
+        if not job.timeout_seconds or job.isolation == "process":
             return
 
         with self._registry_lock:
@@ -212,9 +253,10 @@ class BaseScheduler(ABC):
             "timeout_seconds is set on a sync job, where it cannot stop the job. On expiry "
             "Chronis marks the job failed and retries it, but Python cannot kill the thread, "
             "so the function keeps running (see get_worker_status()['abandoned_threads']). "
-            "To make the timeout real, give the blocking call its own timeout (e.g. "
-            "requests.get(..., timeout=...)), or write the job as an async function, where "
-            "the timeout is a genuine cancellation.",
+            "To make the timeout real: give the blocking call its own timeout (e.g. "
+            "requests.get(..., timeout=...)), pass isolation='process' so the job runs in a "
+            "child process that can be killed, or write it as an async function, where the "
+            "timeout is a genuine cancellation.",
             job_id=job.job_id,
             func_name=job.func_name,
             timeout_seconds=job.timeout_seconds,
