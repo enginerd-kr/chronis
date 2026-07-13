@@ -1,5 +1,6 @@
 """Base scheduler abstract class."""
 
+import inspect
 import threading
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -176,6 +177,7 @@ class BaseScheduler(ABC):
                 self._success_handler_registry[job.job_id] = job.on_success
 
         self._ensure_function_registered(job)
+        self._warn_if_timeout_is_not_enforceable(job)
 
         job_data = job.to_dict()
         try:
@@ -183,6 +185,40 @@ class BaseScheduler(ABC):
             return JobInfo.from_dict(result)  # type: ignore[arg-type]
         except ValueError as e:
             raise JobAlreadyExistsError(str(e)) from e
+
+    def _warn_if_timeout_is_not_enforceable(self, job: JobDefinition) -> None:
+        """Warn when a timeout will be recorded but cannot actually be enforced.
+
+        A timeout on a *sync* job is a verdict, not a stop button: Python cannot kill a
+        thread, so when it expires Chronis marks the job failed, fires on_failure and
+        schedules the retry — while the function keeps running, holding whatever it holds.
+        Users reasonably read ``timeout=300`` as "this job stops after 300s", so say plainly
+        that it does not.
+
+        Async jobs are not warned about: their timeout is a real cancellation.
+        """
+        if not job.timeout_seconds:
+            return
+
+        with self._registry_lock:
+            func = self._job_registry.get(job.func_name)
+
+        # Unknown here: _ensure_function_registered already warned, and we cannot tell
+        # whether the process that runs it has a sync or an async function.
+        if func is None or inspect.iscoroutinefunction(func):
+            return
+
+        self.logger.warning(
+            "timeout_seconds is set on a sync job, where it cannot stop the job. On expiry "
+            "Chronis marks the job failed and retries it, but Python cannot kill the thread, "
+            "so the function keeps running (see get_worker_status()['abandoned_threads']). "
+            "To make the timeout real, give the blocking call its own timeout (e.g. "
+            "requests.get(..., timeout=...)), or write the job as an async function, where "
+            "the timeout is a genuine cancellation.",
+            job_id=job.job_id,
+            func_name=job.func_name,
+            timeout_seconds=job.timeout_seconds,
+        )
 
     def _ensure_function_registered(self, job: JobDefinition) -> None:
         """Register the job's callable, and warn when a job function is unknown here.

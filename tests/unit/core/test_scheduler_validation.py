@@ -378,3 +378,62 @@ class TestNoSilentlyDeadJobs:
         scheduler.resume_job("late")
 
         assert scheduler.storage.get_job("late")["next_run_time"] == stale
+
+
+class TestTimeoutEnforceabilityWarning:
+    """`timeout=300` reads as "this job stops after 300s". On a sync job it does not.
+
+    Chronis marks it failed and retries, but Python cannot kill the thread, so the function
+    runs on. Users should learn that when they set the timeout, not when threads pile up.
+    """
+
+    def _scheduler_and_warnings(self):
+        scheduler = PollingScheduler(storage_adapter=InMemoryStorage(), polling_interval_seconds=1)
+        warnings = []
+        scheduler.logger.warning = lambda msg, **kwargs: warnings.append((msg, kwargs))
+        return scheduler, warnings
+
+    def test_sync_job_with_timeout_is_warned(self):
+        scheduler, warnings = self._scheduler_and_warnings()
+        scheduler.register_job_function("sync_job", lambda **kwargs: None)
+
+        job = scheduler.every(minutes=5).config(timeout=300).run("sync_job")
+
+        assert len(warnings) == 1
+        message, context = warnings[0]
+        assert "cannot stop the job" in message
+        assert context["job_id"] == job.job_id
+        assert context["timeout_seconds"] == 300
+
+    def test_async_job_with_timeout_is_not_warned(self):
+        """An async timeout is a genuine cancellation — nothing to warn about."""
+        scheduler, warnings = self._scheduler_and_warnings()
+
+        async def async_job(**kwargs):
+            pass
+
+        scheduler.register_job_function("async_job", async_job)
+
+        scheduler.every(minutes=5).config(timeout=300).run("async_job")
+
+        assert warnings == []
+
+    def test_sync_job_without_timeout_is_not_warned(self):
+        scheduler, warnings = self._scheduler_and_warnings()
+        scheduler.register_job_function("sync_job", lambda **kwargs: None)
+
+        scheduler.every(minutes=5).run("sync_job")
+
+        assert warnings == []
+
+    def test_unregistered_function_is_not_double_warned(self):
+        """We cannot know if the process that runs it has a sync or async function.
+
+        It already got the "not registered here" warning; a guess on top would be noise.
+        """
+        scheduler, warnings = self._scheduler_and_warnings()
+
+        scheduler.every(minutes=5).config(timeout=300).run("lives_on_a_worker_pod")
+
+        assert len(warnings) == 1
+        assert "not registered" in warnings[0][0]
